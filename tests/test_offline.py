@@ -452,6 +452,46 @@ def test_writable_projection_default(live):
     assert code == 200 and json.loads(body)["writable"] is True
 
 
+# ── 前端可渲染性（静态回归，不依赖浏览器）────────────────
+
+def _fn_names(js: str) -> set:
+    import re
+    return set(re.findall(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(", js))
+
+
+def test_ui_no_function_id_collision():
+    """浏览器里 id="badges" 会生成 window.badges 覆盖同名函数，页面动态区全空。"""
+    import re
+    fns = _fn_names(ui._JS)
+    ids = set(re.findall(r'\bid="([\w-]+)"', ui._BODY))
+    assert not (fns & ids), "函数与元素 id 撞名：%s" % sorted(fns & ids)
+
+
+def _snapshot_html() -> str:
+    import importlib.util
+    p = ROOT / "tools" / "make_snapshot.py"
+    spec = importlib.util.spec_from_file_location("ad_make_snapshot", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.build_html()
+
+
+def test_snapshot_keeps_all_function_definitions():
+    """早期 `.*?\\n\\}` 跨函数吞并，把 renderBadges 定义删掉；此用例堵死回归。"""
+    import re
+    html = _snapshot_html()
+    m = re.search(r"<script>(.*?)</script>", html, re.S)
+    assert m and _fn_names(m.group(1)) == _fn_names(ui._JS)
+
+
+def test_snapshot_is_truly_offline():
+    html = _snapshot_html()
+    assert "function state(){ return Promise.resolve(ST); }" in html
+    assert "fetch('/api/state" not in html and "fetch('/api/action" not in html
+    assert html.count('id="ro-banner"') == 1
+    assert "离线快照 · 只读预览" in html
+
+
 # ── ACTIONS 全表（离线、不联网）──────────────────────────
 
 def test_every_action_reachable_offline(env, monkeypatch):

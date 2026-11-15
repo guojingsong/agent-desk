@@ -180,7 +180,7 @@ function post(a,p){
 }
 function state(){ return fetch('/api/state?tab='+TAB).then(function(r){return r.json()}); }
 
-function badges(st){
+function renderBadges(st){
   var b=[];
   var bo = st.browser && st.browser.open;
   b.push('<span class="b '+(bo?'on':'off')+'">浏览器 CDP '+(st.browser?st.browser.port:'')+
@@ -195,7 +195,7 @@ function badges(st){
 }
 
 function render(st){
-  ST = st; badges(st);
+  ST = st; renderBadges(st);
   var selRoles = st.roles.map(function(r){
     return '<option value="'+esc(r.key)+'">'+esc(r.name)+'（'+esc(r.key)+'）</option>';}).join('');
   document.getElementById('ag-role').innerHTML = selRoles;

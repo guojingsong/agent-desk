@@ -25,16 +25,32 @@ def build_html() -> str:
     st = state.build(probe=False)  # 不探测 CDP，纯读 data/ 真值
     html = ui.render(st, token="")
 
+    # `state()` 是单行函数：正则必须锁死在单行内。早期写成 `.*?\\n\\}`（re.S），
+    # 会一路吞到下一个函数的结尾 `}`，把 renderBadges 定义整段删掉，快照变成死页面。
     html, n_state = re.subn(
-        r"function state\(\)\{.*?\n\}",
+        r"function state\(\)\{[^\n]*\}",
         "function state(){ return Promise.resolve(ST); }",
-        html, count=1, flags=re.S)
+        html, count=1)
     html, n_post = re.subn(
         r"function post\(a,p\)\{.*?\n\}",
         "function post(a,p){ return Promise.resolve({ok:false,why:'离线快照：写动作需启动管理台服务'}); }",
         html, count=1, flags=re.S)
     if n_state != 1 or n_post != 1:
         raise RuntimeError("页面结构变化，快照补丁失配：state=%d post=%d" % (n_state, n_post))
+
+    # 补丁不得吞并/新增任何函数定义：函数名集合必须与源 JS 完全一致。
+    # 这一条是上一段正则缺陷的回归闸门，比「HTTP 200 / 语法通过」更早发现问题。
+    def fn_names(js: str) -> set:
+        return set(re.findall(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(", js))
+
+    src_names = fn_names(ui._JS)
+    m = re.search(r"<script>(.*?)</script>", html, re.S)
+    out_names = fn_names(m.group(1)) if m else set()
+    if src_names != out_names:
+        raise RuntimeError("快照补丁改变了函数定义集合：缺 %s / 多 %s"
+                           % (sorted(src_names - out_names), sorted(out_names - src_names)))
+    if "fetch('/api/state" in html or "fetch('/api/action" in html:
+        raise RuntimeError("快照仍含 HTTP 取数，离线补丁未生效")
 
     # 页面本身在 token 为空时会渲染只读横幅；复用它而不是再叠一条，
     # 只把文案换成快照说明。横幅消失即视为页面契约变化，显式报错。

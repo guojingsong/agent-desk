@@ -138,7 +138,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 </div>
 <script>
 var TK = "";
-var ST = {"product": {"name": "元工具-AgentDesk", "version": "0.1.0", "root": "L:\\githubworkspace\\rhgc-projects\\agent-desk", "at": "2026-11-15 12:04:38"}, "tab": "", "agent": "", "agents": [{"id": "dev-1", "name": "开发一号", "role_key": "dev", "model": "deepseek-chat", "site": "deepseek", "capabilities": ["code", "impl"], "status": "active", "note": "只改 data/work 内文件；回答先给结论再给证据。"}, {"id": "qa-1", "name": "测试一号", "role_key": "qa", "model": "deepseek-chat", "site": "deepseek", "capabilities": ["review", "evidence"], "status": "active", "note": "只认可跑证据，不写主观结论。"}], "channels": [{"id": "dev-1", "name": "开发一号", "role_key": "dev", "role_name": "开发教官", "model": "deepseek-chat", "status": "active", "bound": false, "mode": "", "chat_id": "", "url": "", "title": "", "bound_at": "", "last_seen": "", "has_prev_web": false, "health": {}, "last_reply_chars": 0, "last_question": ""}, {"id": "qa-1", "name": "测试一号", "role_key": "qa", "role_name": "测试教官", "model": "deepseek-chat", "status": "active", "bound": false, "mode": "", "chat_id": "", "url": "", "title": "", "bound_at": "", "last_seen": "", "has_prev_web": false, "health": {}, "last_reply_chars": 0, "last_question": ""}], "roles": [{"key": "gm", "name": "总经理", "title": "GM", "duty": "定目标、拆活、裁决冲突"}, {"key": "arch", "name": "架构教官", "title": "ARCH", "duty": "定架构与边界，守住分层"}, {"key": "pm", "name": "需求教官", "title": "PM", "duty": "把话变成可验收的需求"}, {"key": "dev", "name": "开发教官", "title": "DEV", "duty": "按卡实现，交付可跑代码"}, {"key": "doc", "name": "文档教官", "title": "DOC", "duty": "写清事实与用法，不写宣传"}, {"key": "qa", "name": "测试教官", "title": "QA", "duty": "用可跑证据判定，不写主观结论"}], "sessions": [], "artifacts": [], "trace": [], "many": {"running": false, "total": 0, "done": 0, "items": [], "question": "", "ids": [], "started_at": "", "finished_at": "", "error": "", "ok": true}, "api": {"ok": true, "configured": false, "model": "deepseek-chat", "base_url": "https://api.deepseek.com", "note": "key 只从环境变量 DEEPSEEK_API_KEY 或工程根 .env 读；本页不显示明文"}, "browser": {"port": 9222, "open": null, "probed": false}, "writable": true, "counts": {"agents": 2, "bound_web": 0, "bound_api": 0, "sessions": 0, "artifacts": 0}};
+var ST = {"product": {"name": "元工具-AgentDesk", "version": "0.1.0", "root": "L:\\githubworkspace\\rhgc-projects\\agent-desk", "at": "2026-11-15 12:57:08"}, "tab": "", "agent": "", "agents": [{"id": "dev-1", "name": "开发一号", "role_key": "dev", "model": "deepseek-chat", "site": "deepseek", "capabilities": ["code", "impl"], "status": "active", "note": "只改 data/work 内文件；回答先给结论再给证据。"}, {"id": "qa-1", "name": "测试一号", "role_key": "qa", "model": "deepseek-chat", "site": "deepseek", "capabilities": ["review", "evidence"], "status": "active", "note": "只认可跑证据，不写主观结论。"}], "channels": [{"id": "dev-1", "name": "开发一号", "role_key": "dev", "role_name": "开发教官", "model": "deepseek-chat", "status": "active", "bound": false, "mode": "", "chat_id": "", "url": "", "title": "", "bound_at": "", "last_seen": "", "has_prev_web": false, "health": {}, "last_reply_chars": 0, "last_question": ""}, {"id": "qa-1", "name": "测试一号", "role_key": "qa", "role_name": "测试教官", "model": "deepseek-chat", "status": "active", "bound": false, "mode": "", "chat_id": "", "url": "", "title": "", "bound_at": "", "last_seen": "", "has_prev_web": false, "health": {}, "last_reply_chars": 0, "last_question": ""}], "roles": [{"key": "gm", "name": "总经理", "title": "GM", "duty": "定目标、拆活、裁决冲突"}, {"key": "arch", "name": "架构教官", "title": "ARCH", "duty": "定架构与边界，守住分层"}, {"key": "pm", "name": "需求教官", "title": "PM", "duty": "把话变成可验收的需求"}, {"key": "dev", "name": "开发教官", "title": "DEV", "duty": "按卡实现，交付可跑代码"}, {"key": "doc", "name": "文档教官", "title": "DOC", "duty": "写清事实与用法，不写宣传"}, {"key": "qa", "name": "测试教官", "title": "QA", "duty": "用可跑证据判定，不写主观结论"}], "sessions": [], "artifacts": [], "trace": [], "many": {"running": false, "total": 0, "done": 0, "items": [], "question": "", "ids": [], "started_at": "", "finished_at": "", "error": "", "ok": true}, "api": {"ok": true, "configured": false, "model": "deepseek-chat", "base_url": "https://api.deepseek.com", "note": "key 只从环境变量 DEEPSEEK_API_KEY 或工程根 .env 读；本页不显示明文"}, "browser": {"port": 9222, "open": null, "probed": false}, "writable": true, "counts": {"agents": 2, "bound_web": 0, "bound_api": 0, "sessions": 0, "artifacts": 0}};
 var TAB = "ov";
 var PICK = {};
 
@@ -154,8 +154,22 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){
 function post(a,p){ return Promise.resolve({ok:false,why:'离线快照：写动作需启动管理台服务'}); }
 function state(){ return Promise.resolve(ST); }
 
+function renderBadges(st){
+  var b=[];
+  var bo = st.browser && st.browser.open;
+  b.push('<span class="b '+(bo?'on':'off')+'">浏览器 CDP '+(st.browser?st.browser.port:'')+
+    (bo?' 在线':(bo===false?' 未连上':' 未探测'))+'</span>');
+  b.push('<span class="b '+(st.api&&st.api.configured?'on':'warn')+'">API '+
+    (st.api&&st.api.configured?'已配置':'未配置 DEEPSEEK_API_KEY')+'</span>');
+  b.push('<span class="b">执行体 '+st.counts.agents+'</span>');
+  b.push('<span class="b">网页绑定 '+st.counts.bound_web+'</span>');
+  b.push('<span class="b">API 绑定 '+st.counts.bound_api+'</span>');
+  b.push('<span class="b">v'+st.product.version+'</span>');
+  document.getElementById('badges').innerHTML = b.join('');
+}
+
 function render(st){
-  ST = st; badges(st);
+  ST = st; renderBadges(st);
   var selRoles = st.roles.map(function(r){
     return '<option value="'+esc(r.key)+'">'+esc(r.name)+'（'+esc(r.key)+'）</option>';}).join('');
   document.getElementById('ag-role').innerHTML = selRoles;
