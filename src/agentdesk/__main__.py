@@ -178,6 +178,14 @@ def selftest() -> int:
         # 15. 零依赖扫描
         bad = scan_zero_dep()
         ck(not bad, "零依赖扫描：src/ 不 import V1.0 任何模块", str(bad[:3]) if bad else "0 违规")
+
+        # 16. 共用站点真值（管理端，唯一写方）
+        from . import sites as sites_mod
+        try:
+            rc_sites = sites_mod.selfcheck()
+            ck(rc_sites == 0, "共用站点真值（管理端）：判定 / 读写 / 拒绝非法", "明细见上")
+        except Exception as exc:                      # noqa: BLE001
+            ck(False, "共用站点真值（管理端）", "%s: %s" % (type(exc).__name__, exc))
     finally:
         if old_root is None:
             os.environ.pop(paths.ENV_ROOT, None)
@@ -249,6 +257,9 @@ def main(argv: list = None) -> int:
     ap.add_argument("--token", default="", help="写动作令牌；留空则自动生成（仅回环）")
     ap.add_argument("--lan", action="store_true", help="允许局域网访问（必须同时给 --token）")
     ap.add_argument("--read-only", action="store_true", help="只读模式：禁用所有写动作")
+    ap.add_argument("--sites", default="", metavar="动作",
+                    help="共用站点真值（管理端，唯一写方）："
+                         "list / enable=<id> / disable=<id> / probe[=id,id]")
     a = ap.parse_args(argv)
 
     if a.selftest:
@@ -258,6 +269,10 @@ def main(argv: list = None) -> int:
         print(json.dumps(bad, ensure_ascii=False, indent=2))
         print("零依赖扫描：%s" % ("通过（0 违规）" if not bad else "未通过（%d 违规）" % len(bad)))
         return 0 if not bad else 1
+    if a.sites:
+        from . import sites as sites_mod
+        act, _, arg = a.sites.partition("=")
+        return sites_mod.main(act, arg)      # CDP 端口由 paths.cdp_port() 决定
     if a.list:
         return show_list()
     if a.state:
