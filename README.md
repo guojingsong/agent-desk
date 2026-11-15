@@ -1,0 +1,127 @@
+# 元工具-AgentDesk
+
+> 从「云匠矩阵 V1.0 元工具」中提取 **web 版 agent 管理**能力而成的独立产品。
+> 与 `云匠矩阵 V2.0`（`rhgc-projects/v2`）同一级别：独立仓库、独立真值源、运行时不依赖 V1.0。
+> 建立：2026-11-15。开发过程由 V1.0 元工具管理，交付物零 import V1.0。
+
+---
+
+## 1. 一句话定位
+
+**管 agent 的，不管活。** AgentDesk 只负责把外部智能体（网页版 AI、API 模型）接进来、
+派得出去、收得回来、留得下痕；项目、卡池、评审、签收、工程台账一律不在本产品内。
+
+## 2. 与 V1.0 / V2.0 的三轴关系
+
+| 轴 | 归属 | 说明 |
+|---|---|---|
+| 产物轴（运行时） | **本产品** | 零 import、零读取 V1.0 的代码、账本、事实录与路径配置 |
+| 过程轴（施工期） | V1.0 元工具 | 建项、拆卡、评审、签收由 V1.0 `adminconsole` 执行，数据落本目录 |
+| 数据轴 | **本产品** | `data/` 下四份真值：名册、通道、产物、痕迹，不与 V1.0 `collab/` 共用 |
+
+与 V2.0 的区别：V2.0 是「协同开发工程底座」（管活怎么算完成），
+AgentDesk 是「智能体通道管理台」（管活由谁发出、发出后回来的东西在哪）。
+
+## 3. 能力范围
+
+### 覆盖（用户 2026-11-15 选定：网页版 + API 双通道）
+
+| 能力 | 实现 | 对应 V1.0 action |
+|---|---|---|
+| 执行体名册 | 名册文件（front-matter）+ 角色目录 | `list_agents` / `role_catalog` |
+| 网页版会话绑定 | 新开标签页 → 发开场白 → 等 chat_id → 落绑定 | `ds_map_bind` / `project_activate` |
+| 网页版发件 | 写入输入框 → 触发发送 → 回读确认 | `ds_chat` / `chat_send` |
+| 网页版收件 | 定稿检测 + 稳定窗口 + 超时返回 `stable=false` | `ds_chat_wait` / `chat_pull` |
+| 批量派发 | 多会话并发 + 进度轮询 | `ds_chat_many` / `ds_chat_many_status` |
+| 会话重建 | 标签页失联后重建并回绑 | `ds_session_rebuild` |
+| 产物落盘 | 回复正文写文件，带 sha256 | `ds_to_artifact` |
+| API 通道 | 通道状态 / 激活 / 退回网页版 | `api_status` / `api_activate` / `api_restore_web` |
+| 受围栏 agent loop | 路径围栏 + 命令白名单 + 写入白名单 + 步数/超时上限 + 逐步留痕 | `agent_run` / `agent_runs` |
+| 痕迹 | 每次收发与每步工具调用落 `data/trace/` | `tr` 页签 |
+
+### 不覆盖（保留在 V1.0 元工具）
+
+项目 CRUD、卡四态、评审与签收、工程 13 阶段链、知识库与图谱、成本策略、入职 onboard、
+生命周期与通知、专家团名册。这些与「派出去、收回来」不是同一件事，混在一起正是 V1.0
+`adminconsole.py` 膨胀到 11,838 行的原因。
+
+### 三条硬约束
+
+1. **不代签**：agent 产出只是草稿，签收权永远在人。
+2. **不读凭据**：API 密钥只从环境变量读，不落盘、不进页面、不写日志。
+3. **只读投影**：页面数据由 `state.build()` 从 `data/` 现算，不存第二份状态。
+
+## 4. 血缘（代码私有化，非 import）
+
+| 本工程 | 来源 | 处理 |
+|---|---|---|
+| `src/agentdesk/cdp.py` | `V1/products/pro5-agent/pro5_agent/cdp.py`（477 行） | 整份私有化，补 `CDPError` 语义与来源归因 |
+| `src/agentdesk/web_channel.py` | `V1/tools/adminconsole.py` L888–L2060（`ds_*`） | 重写为通道层，剥离项目/卡池依赖 |
+| `src/agentdesk/api_channel.py` | `V1/tools/apiagent.py` + `adminconsole.py` L2047–L2440 | 保留围栏与留痕语义，去掉项目耦合 |
+| `src/agentdesk/registry.py` | `adminconsole.py::fm_parse` / `list_agents` / `groups_state` | 名册与绑定改为本工程 `data/` 真值 |
+| `src/agentdesk/state.py` | `adminconsole.py::build_state`（原 L344–L410） | 只保留 agent 维度的投影 |
+| `src/agentdesk/server.py` | `adminconsole.py` L9250–L9400 | 保留 token / Host / LAN 只读三道闸 |
+
+**判定「零依赖」的可跑方式**（不靠声明）：
+
+```bash
+python -c "import ast,sys;fs=list(__import__('pathlib').Path('src').rglob('*.py'));\
+bad=[(f,n.names[0].name) for f in fs for n in ast.walk(ast.parse(f.read_text(encoding='utf-8'))) if isinstance(n,ast.Import) and n.names[0].name.split('.')[0] in ('adminconsole','rhgc','webgroup','apiagent','webconsole')];\
+print(bad);sys.exit(1 if bad else 0)"
+```
+
+## 5. 目录
+
+```
+agent-desk/
+├── README.md              本文件
+├── 00-事实录.md           项目真值入口（决定 / 卡况 / 证据）
+├── project.json           元工具可识别的项目描述（rhgc-project/1）
+├── src/agentdesk/
+│   ├── paths.py           根目录与数据路径（唯一口径）
+│   ├── registry.py        名册 + 通道绑定
+│   ├── cdp.py             纯标准库 WebSocket / CDP 客户端
+│   ├── web_channel.py     网页版会话通道
+│   ├── api_channel.py     API 通道 + 受围栏 agent loop
+│   ├── state.py           只读投影
+│   ├── server.py          HTTP 服务与三道闸
+│   ├── ui.py              单页管理界面
+│   └── __main__.py        CLI 入口
+├── tests/                 全离线测试（mock CDP，不联网）
+├── data/                  运行态真值：agents/ channels.json artifacts/ trace/
+├── collab/                施工期过程资产（V1.0 元工具写入，不进交付运行时）
+├── deliverables/          成品与验收证据
+└── docs/                  设计与迁移说明
+```
+
+## 6. 运行
+
+```bash
+cd L:\githubworkspace\rhgc-projects\agent-desk
+
+python -m agentdesk --selftest              # 离线自检，不需要浏览器与网络
+python -m agentdesk --list                  # 名册与绑定的只读视图
+python -m agentdesk --state                 # 完整状态 JSON（页面同源数据）
+python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1）
+```
+
+网页版通道前置条件：浏览器以 `--remote-debugging-port=9222` 启动。
+未启动时 `--selftest` 仍应通过，`activate` 返回明确错误而不挂死。
+
+## 7. 安全边界
+
+- 服务默认只绑 `127.0.0.1`；`--lan` 必须同时给 `--token`，且未带令牌的页面对局域网只读。
+- `POST /api/action` 校验 `X-Console-Token` 与 `Host`，失败一律 403，不回显内部错误。
+- agent loop 的写盘只能落在 `--allow-write` 指定的前缀内；命令只允许白名单前缀。
+- 密钥只从 `DEEPSEEK_API_KEY` 读取；页面与痕迹中永不出现密钥原文。
+
+## 8. 验收判据（可跑，不写「评审通过」）
+
+| 编号 | 判据 | 期望 |
+|---|---|---|
+| AC-01 | `python -m agentdesk --selftest` | 全部 PASS，退出码 0 |
+| AC-02 | 零依赖扫描（见 §4 命令） | 输出 `[]`，退出码 0 |
+| AC-03 | `python -m pytest tests -q` | 全绿，无网络访问 |
+| AC-04 | `GET /api/state` | 200，JSON 含 `agents/channels/artifacts/trace/health` |
+| AC-05 | 无 token 的 `POST /api/action` | 403 |
+| AC-06 | `--lan` 且未给 `--token` | 启动即报错退出，不静默放开 |

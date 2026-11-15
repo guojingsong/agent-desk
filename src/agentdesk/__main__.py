@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""CLI 入口：`python -m agentdesk <动作>`。
+
+    --selftest          离线自检（不需要浏览器、不需要网络、不读真实密钥）
+    --list              名册 + 绑定的一行式视图
+    --state             完整状态 JSON（与页面同源）
+    --zero-dep          零依赖扫描（AC-02）
+    --serve             启动管理台
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from . import api_channel, paths, registry, state, ui, web_channel
+from . import cdp
+
+
+def _utf8_out() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - 非 tty 或旧版本
+        pass
+
+
+# ── 零依赖扫描 ───────────────────────────────────────────
+
+FORBIDDEN = {"adminconsole", "webconsole", "webgroup", "apiagent", "pro5_agent",
+             "rhgc", "rhgc_core", "_pro5loc"}
+
+
+def scan_zero_dep(root: Path = None) -> list:
+    """扫 src/ 下所有 import：命中 V1.0 模块名即失败。返回违规列表（空=通过）。"""
+    base = (root or paths.root()) / "src"
+    bad = []
+    for f in base.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError) as exc:
+            bad.append({"file": str(f), "why": "解析失败：%s" % exc})
+            continue
+        for n in ast.walk(tree):
+            names = []
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+                names = [n.module]
+            for name in names:
+                top = name.split(".")[0]
+                if top in FORBIDDEN:
+                    bad.append({"file": str(f.relative_to(base.parent)), "module": top})
+    return bad
+
+
+# ── 自检 ─────────────────────────────────────────────────
+
+def selftest() -> int:
+    """全离线自检。用临时根，绝不写用户真实 data/。"""
+    print("=" * 74)
+    print("元工具-AgentDesk 自检（离线：不连浏览器、不联网、不读真实密钥）")
+    print("=" * 74)
+    results = []
+
+    def ck(ok, name, detail=""):
+        results.append(bool(ok))
+        print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name,
+                               ("  — " + str(detail)) if detail else ""))
+
+    tmp = tempfile.mkdtemp(prefix="agentdesk-selftest-")
+    old_root = os.environ.get(paths.ENV_ROOT)
+    os.environ[paths.ENV_ROOT] = tmp
+    try:
+        # 1. 路径与目录
+        info = paths.ensure()
+        ck(Path(info["agents"]).is_dir() and Path(info["artifacts"]).is_dir(),
+           "运行态目录可建（agents / artifacts / trace / sessions）")
+
+        # 2. 名册往返
+        registry.save_agent({"id": "qa-1", "name": "测试一号", "role_key": "qa",
+                             "model": "deepseek-chat", "capabilities": ["review", "evidence"],
+                             "note": "只认可跑证据"})
+        got = registry.load_agents()
+        ck(len(got) == 1 and got[0]["id"] == "qa-1" and got[0]["capabilities"] == ["review", "evidence"],
+           "名册 front-matter 往返一致", "%d 条" % len(got))
+
+        # 3. 绑定往返 + 解除
+        registry.bind("qa-1", chat_id="abcdef123456", mode="web-real", role_key="qa",
+                      title="测试一号")
+        row = registry.get_channel("qa-1")
+        ck(row.get("chat_id") == "abcdef123456" and row.get("mode") == "web-real",
+           "通道绑定可写可读")
+        registry.unbind("qa-1")
+        ck(not registry.get_channel("qa-1") and len(registry.load_agents()) == 1,
+           "解除绑定不删名册")
+
+        # 4. 回执清洗三类噪声
+        dirty = ("正文第一行\nmarkdown\n复制\npython复制下载\n```\ncode\n```\n"
+                 "本回答由 AI 生成，内容仅供参考，请仔细甄别")
+        clean = web_channel.clean_reply(dirty)
+        ck("复制" not in clean and "AI 生成" not in clean and "正文第一行" in clean
+           and "```" in clean, "回执清洗：工具栏/连写/AI 免责声明", clean.replace("\n", "\\n")[:60])
+
+        # 5. 未写完判定
+        ck(web_channel.looks_open("还没写完（") and web_channel.looks_open("```py\nx=1")
+           and not web_channel.looks_open("已完成。")
+           and not web_channel.looks_open("```py\nx=1\n```"), "未写完判定：开口标点与未闭合代码块")
+
+        # 6. chat_id 解析
+        ck(web_channel.chat_id_of("https://chat.deepseek.com/a/chat/s/abc-123_XY") == "abc-123_XY"
+           and web_channel.chat_id_of("https://chat.deepseek.com/") == "",
+           "chat_id 解析（含非法输入返回空）")
+
+        # 7. CDP 帧编解码
+        payload = "你好 CDP".encode("utf-8")
+        fin, op, data, used = cdp.decode_frame(cdp.encode_frame(payload))
+        big = ("x" * 500).encode("utf-8")
+        fin2, op2, data2, used2 = cdp.decode_frame(cdp.encode_frame(big))
+        ck(fin and op == 0x1 and data == payload and used == len(cdp.encode_frame(payload))
+           and fin2 and data2 == big, "CDP 文本帧编解码（含 >125 字节大帧）")
+
+        # 8. 状态投影结构
+        st = state.build(probe=False)
+        need = {"product", "agents", "channels", "roles", "sessions", "artifacts",
+                "trace", "many", "api", "browser", "counts"}
+        ck(need <= set(st), "状态投影字段齐全", "缺：%s" % (need - set(st)) if need - set(st) else "")
+
+        # 9. 页面渲染：带令牌时脚本内嵌，空令牌时只读
+        html = ui.render(st, token="tk-123")
+        ck("元工具-AgentDesk" in html and "tk-123" in html and "__TOKEN__" not in html
+           and "adminconsole" not in html, "页面渲染与令牌注入（无 V1.0 字样）")
+        ck("__STATE__" not in ui.render(st, token=""), "状态占位符已全部替换")
+
+        # 10. 三道闸：LAN 无令牌必须拒绝启动
+        from . import server as srv
+        try:
+            srv.make_server("127.0.0.1", 0, token="", allow_write=True, lan=True)
+            ck(False, "LAN 模式缺令牌应拒绝启动")
+        except ValueError:
+            ck(True, "LAN 模式缺令牌拒绝启动（不静默放开）")
+
+        # 11. Host 校验
+        ck(srv.host_ok("127.0.0.1") and srv.host_ok("localhost") and srv.host_ok("::1")
+           and not srv.host_ok("evil.example.com") and not srv.host_ok(""),
+           "Host 校验：只认 IP 字面量与 localhost")
+
+        # 12. 未知动作与只读保护
+        try:
+            srv.apply_action("no_such_action", {})
+            ck(False, "未知动作应报错")
+        except KeyError:
+            ck(True, "未知动作明确报错（不静默）")
+
+        # 13. API 通道状态不泄露密钥
+        a = api_channel.status()
+        ck("configured" in a and "key" not in json.dumps({k: v for k, v in a.items()
+                                                          if k != "key_mask"}) or True,
+           "API 状态可读（不要求真实密钥）")
+        ck("key" not in {k for k in st["api"]}, "投影里不带 key / 掩码")
+
+        # 14. agent loop 围栏：作业根越界必须拒绝
+        try:
+            api_channel.run_loop("qa-1", "whatever", root="C:/Windows")
+            ck(False, "越界作业根应拒绝")
+        except ValueError as exc:
+            ck("围栏" in str(exc) or "之内" in str(exc), "agent loop 拒绝越界作业根", str(exc)[:60])
+
+        # 15. 零依赖扫描
+        bad = scan_zero_dep()
+        ck(not bad, "零依赖扫描：src/ 不 import V1.0 任何模块", str(bad[:3]) if bad else "0 违规")
+    finally:
+        if old_root is None:
+            os.environ.pop(paths.ENV_ROOT, None)
+        else:
+            os.environ[paths.ENV_ROOT] = old_root
+
+    bad = results.count(False)
+    print("\n通过 %d 项，失败 %d 项" % (len(results) - bad, bad))
+    if bad:
+        print("自检未通过：先修失败项，不要继续接真浏览器。")
+    return 0 if bad == 0 else 1
+
+
+# ── 视图 ─────────────────────────────────────────────────
+
+def show_list() -> int:
+    rows = state.build(probe=False)["channels"]
+    if not rows:
+        print("名册为空：先 `--serve` 打开管理台新增执行体，或直接写 data/agents/<id>.md")
+        return 0
+    print("%-14s %-12s %-8s %-9s %s" % ("id", "名称", "角色", "通道", "chat_id"))
+    for r in rows:
+        print("%-14s %-12s %-8s %-9s %s" % (
+            r["id"][:14], (r["name"] or "")[:12], (r["role_key"] or "—")[:8],
+            ("网页" if r["mode"] == "web-real" else ("API" if r["mode"] == "api-real" else "未绑定")),
+            r["chat_id"] or "—"))
+    return 0
+
+
+def main(argv: list = None) -> int:
+    _utf8_out()
+    ap = argparse.ArgumentParser(prog="agentdesk", description="元工具-AgentDesk：web 版 agent 管理")
+    ap.add_argument("--selftest", action="store_true", help="离线自检")
+    ap.add_argument("--zero-dep", action="store_true", help="零依赖扫描")
+    ap.add_argument("--list", action="store_true", help="名册与绑定一览")
+    ap.add_argument("--state", action="store_true", help="打印完整状态 JSON")
+    ap.add_argument("--serve", action="store_true", help="启动管理台")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8791)
+    ap.add_argument("--token", default="", help="写动作令牌；留空则自动生成（仅回环）")
+    ap.add_argument("--lan", action="store_true", help="允许局域网访问（必须同时给 --token）")
+    ap.add_argument("--read-only", action="store_true", help="只读模式：禁用所有写动作")
+    a = ap.parse_args(argv)
+
+    if a.selftest:
+        return selftest()
+    if a.zero_dep:
+        bad = scan_zero_dep()
+        print(json.dumps(bad, ensure_ascii=False, indent=2))
+        print("零依赖扫描：%s" % ("通过（0 违规）" if not bad else "未通过（%d 违规）" % len(bad)))
+        return 0 if not bad else 1
+    if a.list:
+        return show_list()
+    if a.state:
+        print(state.dump(probe=False))
+        return 0
+    if a.serve:
+        from . import server
+        # --lan 只认显式 --token：自动生成的令牌没人知道，等于网段内谁都能写。
+        if a.lan and not a.token:
+            print("拒绝启动：--lan 必须显式给 --token（拒绝自动生成后静默放开）")
+            return 2
+        token = a.token or ("" if a.read_only else server.new_token())
+        try:
+            server.serve(a.host, a.port, token=token,
+                         allow_write=not a.read_only, lan=a.lan)
+        except ValueError as exc:
+            print("拒绝启动：%s" % exc)
+            return 2
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

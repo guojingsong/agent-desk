@@ -1,0 +1,14 @@
+# 运行态真值：不进版本库（每个部署各自一份）
+data/
+# 密钥
+.env
+*.key
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+# 施工期过程资产由元工具写入，按需纳管；先忽略机器产物
+collab/agent-runs/*.tmp

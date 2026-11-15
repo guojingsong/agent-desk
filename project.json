@@ -1,0 +1,26 @@
+{
+  "schema": "rhgc-project/1",
+  "id": "agent-desk",
+  "name": "元工具-AgentDesk",
+  "kind": "product",
+  "status": "active",
+  "owner": "human-owner",
+  "goal": "从云匠矩阵 V1.0 元工具中提取 web 版 agent 管理能力，做成项目级独立产品，与云匠矩阵 V2.0 同级。范围：网页版通道（CDP 接管网页版 AI 的激活、绑定、发件、收件、批量、重建、产物落盘）+ API 通道（状态/激活/退回网页版 + 受围栏 agent loop）。运行时不 import、不读取 V1.0 的任何代码、账本、事实录与路径配置。三条硬约束：不代签、不读凭据、只读投影。所有完成判据写成可跑命令 + 期望输出。",
+  "members": [],
+  "roles": [],
+  "links": {},
+  "prompts": [],
+  "gm_role": "gm",
+  "gm_role_name": "总经理",
+  "review": {
+    "sites": [
+      "deepseek"
+    ],
+    "roles": [
+      "code",
+      "evid"
+    ]
+  },
+  "template": "software",
+  "created_at": "2026-11-15 11:18:00"
+}
