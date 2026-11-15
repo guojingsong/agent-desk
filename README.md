@@ -108,6 +108,10 @@ python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1
 网页版通道前置条件：浏览器以 `--remote-debugging-port=9222` 启动。
 未启动时 `--selftest` 仍应通过，`activate` 返回明确错误而不挂死。
 
+**不启动服务也能看界面**：`deliverables/管理台-离线快照.html` 是生成时的只读状态投影，
+把取数改为读内嵌 JSON、写动作改为明确拒绝，双击即可打开；它不替代管理台，仅用于交付审阅。
+重新生成：`PYTHONPATH=src python tools/make_snapshot.py`（脚本会检测页面补丁是否失配，失配即报错而非产出坏快照）。
+
 ## 7. 安全边界
 
 - 服务默认只绑 `127.0.0.1`；`--lan` 必须同时给 `--token`，且未带令牌的页面对局域网只读。
