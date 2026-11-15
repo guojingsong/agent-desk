@@ -4,6 +4,8 @@
     --selftest          离线自检（不需要浏览器、不需要网络、不读真实密钥）
     --list              名册 + 绑定的一行式视图
     --state             完整状态 JSON（与页面同源）
+    --bind ID --chat-id X   手工挂接已有网页会话（不碰浏览器）
+    --unbind ID        解除绑定，不删名册
     --zero-dep          零依赖扫描（AC-02）
     --serve             启动管理台
 """
@@ -140,7 +142,8 @@ def selftest() -> int:
         # 10. 三道闸：LAN 无令牌必须拒绝启动
         from . import server as srv
         try:
-            srv.make_server("127.0.0.1", 0, token="", allow_write=True, lan=True)
+            probe_srv = srv.make_server("127.0.0.1", 0, token="", allow_write=True, lan=True)
+            probe_srv.server_close()   # 万一闸失效，也别把 socket 留在自检进程里
             ck(False, "LAN 模式缺令牌应拒绝启动")
         except ValueError:
             ck(True, "LAN 模式缺令牌拒绝启动（不静默放开）")
@@ -157,12 +160,13 @@ def selftest() -> int:
         except KeyError:
             ck(True, "未知动作明确报错（不静默）")
 
-        # 13. API 通道状态不泄露密钥
+        # 13. API 通道状态字段齐全且不带明文；投影里连掩码与长度也去掉
         a = api_channel.status()
-        ck("configured" in a and "key" not in json.dumps({k: v for k, v in a.items()
-                                                          if k != "key_mask"}) or True,
-           "API 状态可读（不要求真实密钥）")
-        ck("key" not in {k for k in st["api"]}, "投影里不带 key / 掩码")
+        ck({"ok", "configured", "key_mask", "key_len", "model", "base_url"} <= set(a)
+           and "key" not in a, "API 状态字段齐全且不含明文 key",
+           "字段：%s" % "/".join(sorted(a)))
+        ck(not ({"key", "key_mask", "key_len"} & set(st["api"])),
+           "投影里不带 key / 掩码 / 长度")
 
         # 14. agent loop 围栏：作业根越界必须拒绝
         try:
@@ -203,6 +207,30 @@ def show_list() -> int:
     return 0
 
 
+def cmd_bind(agent_id: str, chat_id: str, url: str, title: str) -> int:
+    """手工挂接已有网页会话。不碰浏览器，只写 data/channels.json。"""
+    if not chat_id:
+        print("拒绝绑定：--bind 必须同时给 --chat-id（/a/chat/s/ 后面那段）")
+        return 2
+    try:
+        out = web_channel.bind_manual(agent_id, chat_id, url=url, title=title)
+    except (ValueError, KeyError) as exc:
+        print("绑定失败：%s" % exc)
+        return 2
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_unbind(agent_id: str) -> int:
+    try:
+        out = web_channel.unbind(agent_id)
+    except (ValueError, KeyError) as exc:
+        print("解除失败：%s" % exc)
+        return 2
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list = None) -> int:
     _utf8_out()
     ap = argparse.ArgumentParser(prog="agentdesk", description="元工具-AgentDesk：web 版 agent 管理")
@@ -210,6 +238,11 @@ def main(argv: list = None) -> int:
     ap.add_argument("--zero-dep", action="store_true", help="零依赖扫描")
     ap.add_argument("--list", action="store_true", help="名册与绑定一览")
     ap.add_argument("--state", action="store_true", help="打印完整状态 JSON")
+    ap.add_argument("--bind", metavar="ID", help="手工绑定：--bind <id> --chat-id <chat_id>")
+    ap.add_argument("--unbind", metavar="ID", help="解除绑定（不删名册）")
+    ap.add_argument("--chat-id", default="", help="配合 --bind：网页会话 id 或完整 URL")
+    ap.add_argument("--url", default="", help="配合 --bind：会话 URL，留空则由 chat_id 推出")
+    ap.add_argument("--title", default="", help="配合 --bind：会话标题")
     ap.add_argument("--serve", action="store_true", help="启动管理台")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8791)
@@ -230,6 +263,10 @@ def main(argv: list = None) -> int:
     if a.state:
         print(state.dump(probe=False))
         return 0
+    if a.bind:
+        return cmd_bind(a.bind, a.chat_id, a.url, a.title)
+    if a.unbind:
+        return cmd_unbind(a.unbind)
     if a.serve:
         from . import server
         # --lan 只认显式 --token：自动生成的令牌没人知道，等于网段内谁都能写。

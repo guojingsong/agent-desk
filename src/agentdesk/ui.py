@@ -171,6 +171,7 @@ function go(k){ TAB = k;
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 function post(a,p){
+  if(!TK) return Promise.resolve({ok:false,why:'只读模式：本页未获写令牌，写动作不会发出'});
   return fetch('/api/action',{method:'POST',
     headers:{'Content-Type':'application/json','X-Console-Token':TK},
     body:JSON.stringify({action:a,params:p||{}})})
@@ -349,9 +350,17 @@ def render(st: dict, token: str = "") -> str:
     payload = json.dumps(body, ensure_ascii=False).replace("</", "<\\/")
     js = (_JS.replace("__TOKEN__", json.dumps(token or ""))
              .replace("__STATE__", payload))
-    return (
+    page = (
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>元工具-AgentDesk</title><style>" + _CSS + "</style></head><body>"
         + _BODY + "<script>" + js + "</script></body></html>"
     )
+    # 只读状态必须看得见，不能让人点了按钮才从 403 里发现
+    if not (token and body.get("writable", True)):
+        banner = ('<div id="ro-banner" style="background:#fff8e1;border-bottom:1px solid #e6c86a;'
+                  'color:#6b5310;padding:8px 16px;font:13px/1.6 system-ui,sans-serif">'
+                  '只读模式 · 本页未获写令牌，或服务端以 --read-only 启动；写动作会被拒绝（403）'
+                  '</div>')
+        page = page.replace("<body>", "<body>" + banner, 1)
+    return page

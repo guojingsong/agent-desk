@@ -69,7 +69,10 @@ def _channel_row(agent: dict, ch: dict) -> dict:
     }
 
 
-def build(tab: str = "", agent_id: str = "", probe: bool = True) -> dict:
+def build(tab: str = "", agent_id: str = "", probe: bool = True,
+          writable: bool = True) -> dict:
+    """`writable` 由服务层按启动参数注入，表示服务端是否允许写；
+    不带服务调用（CLI / 快照 / 自检）默认 True，不猜测权限。"""
     paths.ensure()
     agents = registry.load_agents()
     chans = registry.load_channels()["channels"]
@@ -101,7 +104,7 @@ def build(tab: str = "", agent_id: str = "", probe: bool = True) -> dict:
         "many": web_channel.send_many_status(),
         "api": api,
         "browser": browser_state(probe),
-        "writable": True,
+        "writable": bool(writable),
         "counts": {
             "agents": len(agents),
             "bound_web": sum(1 for r in rows if r["bound"] and r["mode"] == "web-real"),
@@ -121,5 +124,6 @@ def _version() -> str:
         return "0.0.0"
 
 
-def dump(tab: str = "", agent_id: str = "", probe: bool = True) -> str:
-    return json.dumps(build(tab, agent_id, probe), ensure_ascii=False, indent=2)
+def dump(tab: str = "", agent_id: str = "", probe: bool = True,
+         writable: bool = True) -> str:
+    return json.dumps(build(tab, agent_id, probe, writable), ensure_ascii=False, indent=2)

@@ -88,8 +88,9 @@ agent-desk/
 │   ├── ui.py              单页管理界面
 │   └── __main__.py        CLI 入口
 ├── tests/                 全离线测试（mock CDP，不联网）
+├── tools/                 可复跑验收脚本：make_snapshot / e2e_coldstart
 ├── data/                  运行态真值：agents/ channels.json artifacts/ trace/
-├── collab/                施工期过程资产（V1.0 元工具写入，不进交付运行时）
+├── collab/slices/         施工期卡池（AD-01..05 全部 review，未签收）
 ├── deliverables/          成品与验收证据
 └── docs/                  设计与迁移说明
 ```
@@ -102,8 +103,14 @@ cd L:\githubworkspace\rhgc-projects\agent-desk
 python -m agentdesk --selftest              # 离线自检，不需要浏览器与网络
 python -m agentdesk --list                  # 名册与绑定的只读视图
 python -m agentdesk --state                 # 完整状态 JSON（页面同源数据）
+python -m agentdesk --bind dev-1 --chat-id abc-123_XY   # 手工挂接已有会话
+python -m agentdesk --unbind dev-1         # 解除绑定，不删名册
 python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1）
+python -m agentdesk --serve --read-only     # 只读管理台：投影 writable=false
 ```
+
+`--bind` 不碰浏览器，只写 `data/channels.json`；`--chat-id` 既可传 `/a/chat/s/` 后面那段，
+也可传完整 URL。`--unbind` 只解绑、不删名册。
 
 网页版通道前置条件：浏览器以 `--remote-debugging-port=9222` 启动。
 未启动时 `--selftest` 仍应通过，`activate` 返回明确错误而不挂死。
@@ -126,6 +133,8 @@ python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1
 | AC-01 | `python -m agentdesk --selftest` | 全部 PASS，退出码 0 |
 | AC-02 | 零依赖扫描（见 §4 命令） | 输出 `[]`，退出码 0 |
 | AC-03 | `python -m pytest tests -q` | 全绿，无网络访问 |
-| AC-04 | `GET /api/state` | 200，JSON 含 `agents/channels/artifacts/trace/health` |
+| AC-04 | `GET /api/state` | 200，顶层含 `product/agents/channels/roles/sessions/artifacts/trace/many/api/browser/counts/writable`；`health` 在每个 `channels[]` 元素内 |
 | AC-05 | 无 token 的 `POST /api/action` | 403 |
 | AC-06 | `--lan` 且未给 `--token` | 启动即报错退出，不静默放开 |
+| AC-07 | `--bind` → `--list` → `--unbind` | 绑定可见、解绑不删名册；缺 `--chat-id` 时 rc=2 |
+| AC-08 | `--serve --read-only` 后 `GET /api/state` | `writable=false`，且 POST 一律 403 `why=read-only` |

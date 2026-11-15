@@ -36,13 +36,13 @@ def build_html() -> str:
     if n_state != 1 or n_post != 1:
         raise RuntimeError("页面结构变化，快照补丁失配：state=%d post=%d" % (n_state, n_post))
 
-    banner = (
-        '<div style="background:#fff8e1;border-bottom:1px solid #e6c86a;color:#6b5310;'
-        'padding:8px 16px;font:13px/1.6 system-ui,sans-serif">'
-        '离线快照 · 只读预览，数据为生成时的真值投影；写动作需启动管理台服务'
-        '</div>')
-    html = html.replace("<body>", "<body>" + banner, 1)
-    return html
+    # 页面本身在 token 为空时会渲染只读横幅；复用它而不是再叠一条，
+    # 只把文案换成快照说明。横幅消失即视为页面契约变化，显式报错。
+    old = "只读模式 · 本页未获写令牌，或服务端以 --read-only 启动；写动作会被拒绝（403）"
+    new = "离线快照 · 只读预览，数据为生成时的真值投影；写动作需启动管理台服务"
+    if 'id="ro-banner"' not in html or old not in html:
+        raise RuntimeError("页面只读横幅结构变化，快照文案补丁失配")
+    return html.replace(old, new, 1)
 
 
 def main() -> int:

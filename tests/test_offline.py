@@ -384,3 +384,123 @@ def test_cli_lan_without_token_exits_2(tmp_path):
                        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 2
     assert "拒绝启动" in (r.stdout + r.stderr)
+
+
+# ── CLI 绑定往返（AC-07）─────────────────────────────────
+
+def _cli(tmp_path, *args):
+    """在独立进程里跑 CLI，根指向临时目录，不碰用户真实 data/。"""
+    import os
+    import subprocess
+
+    e = dict(os.environ)
+    e["PYTHONPATH"] = str(ROOT / "src")
+    e["AGENTDESK_ROOT"] = str(tmp_path)
+    return subprocess.run([sys.executable, "-m", "agentdesk", *args],
+                          cwd=str(ROOT), env=e, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=60)
+
+
+def test_cli_bind_list_unbind_roundtrip(env):
+    r = _cli(env, "--bind", "dev-1", "--chat-id", "abc-123_XY")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "abc-123_XY" in r.stdout
+
+    r2 = _cli(env, "--list")
+    assert r2.returncode == 0 and "网页" in r2.stdout and "abc-123_XY" in r2.stdout
+
+    assert _cli(env, "--unbind", "dev-1").returncode == 0
+    r4 = _cli(env, "--list")
+    assert r4.returncode == 0 and "未绑定" in r4.stdout
+    assert [a["id"] for a in registry.load_agents()] == ["dev-1"]  # 解绑不删名册
+
+
+def test_cli_bind_without_chat_id_exits_2(env):
+    r = _cli(env, "--bind", "dev-1")
+    assert r.returncode == 2 and "拒绝绑定" in r.stdout
+
+
+def test_cli_bind_rejects_malformed_chat_id(env):
+    r = _cli(env, "--bind", "dev-1", "--chat-id", "!!bad!!")
+    assert r.returncode == 2 and "绑定失败" in r.stdout
+
+
+# ── 只读投影（AC-08）─────────────────────────────────────
+
+@pytest.fixture()
+def live_ro(env):
+    s = srv.make_server("127.0.0.1", 0, token="", allow_write=False, lan=False)
+    t = threading.Thread(target=s.serve_forever, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    yield "http://127.0.0.1:%d" % s.server_address[1]
+    s.shutdown()
+    s.server_close()
+
+
+def test_readonly_projection_and_post(live_ro):
+    code, body = _get(live_ro + "/api/state")
+    assert code == 200 and json.loads(body)["writable"] is False
+    code, html = _get(live_ro + "/")
+    assert code == 200 and 'id="ro-banner"' in html   # 只读状态看得见
+    code, resp = _post(live_ro, "many_status")
+    assert code == 403 and resp["why"] == "read-only"
+
+
+def test_writable_projection_default(live):
+    code, body = _get(live + "/api/state")
+    assert code == 200 and json.loads(body)["writable"] is True
+
+
+# ── ACTIONS 全表（离线、不联网）──────────────────────────
+
+def test_every_action_reachable_offline(env, monkeypatch):
+    """逐个走 apply_action：允许业务异常（400 类），不允许编码错误 / 真实网络调用。
+
+    假 CDP + 桩掉 wait_reply / send_many / API call / agentloop.run，
+    保证全表跑完不联网、不启动浏览器、不阻塞。
+    """
+    web_channel.set_cdp(fake_cdp())
+    monkeypatch.setattr(web_channel, "wait_reply",
+                        lambda *a, **k: {"reply": "桩回复", "stable": True, "waited": 0})
+    monkeypatch.setattr(web_channel, "send_many",
+                        lambda *a, **k: {"ok": True, "dry": True, "results": []})
+    monkeypatch.setattr(api_channel, "api_key", lambda: "sk-testkey1234567890")
+    monkeypatch.setattr(api_channel, "call", lambda *a, **k: ("桩回复", {}))
+    monkeypatch.setattr(api_channel.agentloop, "run",
+                        lambda *a, **k: {"ok": True, "final": "", "steps": []})
+
+    steps = [
+        ("agent_save", {"id": "qa-9", "name": "全表", "role_key": "qa"}),
+        ("many_status", {}),
+        ("api_status", {}),
+        ("loop_runs", {"id": "dev-1"}),
+        ("web_bind", {"id": "dev-1", "chat_id": "abcdef123456"}),
+        ("web_pull", {"id": "dev-1"}),
+        ("web_health", {"id": "dev-1"}),
+        ("web_send", {"id": "dev-1", "text": "ping"}),
+        ("web_send_wait", {"id": "dev-1", "text": "ping", "wait": 0}),
+        ("artifact_write", {"id": "dev-1", "title": "t", "text": "x", "dry": True}),
+        ("web_rebuild", {"id": "dev-1"}),
+        ("many_send", {"ids": [], "text": "x", "dry": True, "wait": 0}),
+        ("api_activate", {"id": "dev-1"}),
+        ("api_chat", {"id": "dev-1", "text": "ping", "wait": 0}),
+        ("loop_run", {"id": "dev-1", "task": "x", "root": ""}),
+        ("api_restore", {"id": "dev-1"}),
+        ("web_unbind", {"id": "dev-1"}),
+        ("web_activate", {"id": "dev-1", "dry": True, "wait": 0}),
+    ]
+    assert {n for n, _ in steps} == set(srv.ACTIONS), "ACTIONS 表增减后必须同步本用例"
+
+    try:
+        for name, params in steps:
+            try:
+                out = srv.apply_action(name, params)
+            except (ValueError, KeyError, TypeError) as exc:
+                out = {"ok": False, "why": type(exc).__name__ + ": " + str(exc)}
+            except Exception as exc:  # noqa: BLE001 - 其余都是编码错误，必须失败
+                pytest.fail("action %s 抛出非业务异常 %s: %s"
+                            % (name, type(exc).__name__, exc))
+            assert isinstance(out, dict), "%s 未返回 dict" % name
+    finally:
+        web_channel.set_cdp(None)

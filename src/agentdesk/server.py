@@ -194,10 +194,18 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AgentDesk/0.1"
     protocol_version = "HTTP/1.1"
 
-    #: 由 make_server 注入
-    token = ""
-    allow_write = True
-    lan = False
+    # 配置挂在 server 实例上，不挂类属性：同进程起多个服务实例时不能互相覆盖。
+    @property
+    def token(self):
+        return getattr(self.server, "desk_token", "")
+
+    @property
+    def allow_write(self):
+        return getattr(self.server, "desk_allow_write", True)
+
+    @property
+    def lan(self):
+        return getattr(self.server, "desk_lan", False)
 
     def log_message(self, *a):  # 不往 stderr 刷访问日志
         pass
@@ -223,10 +231,11 @@ class Handler(BaseHTTPRequestHandler):
         tab = (q.get("tab", [""])[0] or "")[:2]
         aid = q.get("a", [""])[0]
         if u.path.startswith("/api/state"):
-            return self._json(200, state.build(tab=tab, agent_id=aid))
+            return self._json(200, state.build(tab=tab, agent_id=aid,
+                                               writable=self.allow_write))
         if u.path in ("/", "/index.html"):
             from . import ui
-            st = state.build(tab=tab, agent_id=aid)
+            st = state.build(tab=tab, agent_id=aid, writable=self.allow_write)
             is_loop = self.client_address[0] in ("127.0.0.1", "::1")
             tok = self.token if (self.allow_write and (is_loop or not self.lan)) else ""
             return self._send(200, ui.render(st, token=tok).encode("utf-8"),
@@ -258,10 +267,10 @@ def make_server(host: str = "127.0.0.1", port: int = 8791, token: str = "",
                 allow_write: bool = True, lan: bool = False) -> ThreadingHTTPServer:
     if lan and not token:
         raise ValueError("--lan 必须同时给 --token：否则局域网内任何人都能写")
-    Handler.token = token
-    Handler.allow_write = bool(allow_write)
-    Handler.lan = bool(lan)
     srv = ThreadingHTTPServer((host, port), Handler)
+    srv.desk_token = token
+    srv.desk_allow_write = bool(allow_write)
+    srv.desk_lan = bool(lan)
     srv.daemon_threads = True
     return srv
 
