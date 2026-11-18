@@ -48,9 +48,35 @@ def sessions_dir() -> Path:
     return data() / "sessions"
 
 
+def many_dir() -> Path:
+    """批量派发的落盘真值：批次状态与历史（服务重启后仍可查）。"""
+    return data() / "many"
+
+
+def settings_dir() -> Path:
+    """执行体设定：特殊设定 / 参数 / 限额，按执行体一份 JSON。"""
+    return data() / "settings"
+
+
+def parsers_dir() -> Path:
+    """站点解析方式（选择器覆盖），按站点一份 JSON；默认值在代码里。"""
+    return data() / "parsers"
+
+
+def evidence_dir() -> Path:
+    """执行体证据链：按执行体一份 JSONL（只追加），三态由它派生。"""
+    return data() / "evidence"
+
+
+def config_file() -> Path:
+    """产品级配置（只放引用类信息，绝不放密钥原文）。"""
+    return root() / "agentdesk.json"
+
+
 def ensure() -> dict:
     """建齐运行态目录，返回路径字典（幂等）。"""
-    for p in (agents_dir(), artifacts_dir(), trace_dir(), sessions_dir()):
+    for p in (agents_dir(), artifacts_dir(), trace_dir(), sessions_dir(),
+              many_dir(), settings_dir(), parsers_dir(), evidence_dir()):
         p.mkdir(parents=True, exist_ok=True)
     return {
         "root": str(root()),
@@ -60,6 +86,10 @@ def ensure() -> dict:
         "artifacts": str(artifacts_dir()),
         "trace": str(trace_dir()),
         "sessions": str(sessions_dir()),
+        "many": str(many_dir()),
+        "settings": str(settings_dir()),
+        "parsers": str(parsers_dir()),
+        "evidence": str(evidence_dir()),
     }
 
 
@@ -69,3 +99,23 @@ def cdp_port() -> int:
         return int(raw) if raw else 9222
     except ValueError:
         return 9222
+
+
+def source_sha() -> str:
+    """源码指纹：判断「答你的那个进程」跑的是不是最新代码。
+
+    2026-11-17 实测踩到过：同一端口上活着两个进程，页面看到的与命令行拿到的
+    不是同一份代码（范例库 README 记过同款「假启动」）。把指纹暴露到 /api/health，
+    两边一对就知道有没有第二个实例在服务。
+    """
+    import hashlib
+
+    h = hashlib.sha1()
+    base = Path(__file__).resolve().parent
+    for f in sorted(base.glob("*.py")):
+        try:
+            h.update(f.name.encode("utf-8"))
+            h.update(f.read_bytes())
+        except OSError:
+            continue
+    return h.hexdigest()[:8]

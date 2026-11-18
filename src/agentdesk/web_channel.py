@@ -23,13 +23,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import paths, registry
+from . import catalog, evidence, generic_web, paths, patterns, registry
 
 #: 站点前缀（目前只有 DeepSeek 网页版；换站点改这里 + 三个选择器）
 SITE = "deepseek"
@@ -272,6 +273,25 @@ def _port() -> int:
     return paths.cdp_port()
 
 
+def site_of(agent_id: str) -> str:
+    """执行体所属站点：通道绑定优先，其次名册，最后 DeepSeek。"""
+    ch = registry.get_channel(agent_id)
+    if ch.get("site"):
+        return str(ch["site"])
+    try:
+        return str(registry.get_agent(agent_id).get("site") or SITE)
+    except ValueError:
+        return SITE
+
+
+def _require_supported(agent_id: str, action: str = "该动作") -> str:
+    """返回站点 id；站点不在目录里才拒绝。DeepSeek 与通用站点走不同实现。"""
+    s = site_of(agent_id)
+    if s != SITE and not catalog.get(s):
+        raise ValueError("站点 %s 不在站点目录里，%s不可用" % (s, action))
+    return s
+
+
 def require_browser() -> None:
     mod = cdp_mod()
     if not mod.port_open(_port(), 0.8):
@@ -344,6 +364,47 @@ def _wait_chat_id(sess, timeout: float = 25.0) -> str:
     return ""
 
 
+_JS_CHATS = r"""(() => {
+  const re = /\/a\/chat\/s\/([\w-]+)/;
+  const seen = new Set(), out = [];
+  document.querySelectorAll('a[href*="/a/chat/s/"]').forEach(a => {
+    const m = (a.getAttribute('href') || '').match(re);
+    if (!m) return;
+    const id = m[1];
+    if (seen.has(id)) return;
+    const title = (a.innerText || '').trim().split('\n')[0];
+    if (!title) return;
+    seen.add(id);
+    out.push({id: id, title: title});
+  });
+  return JSON.stringify(out);
+})()"""
+
+
+def list_chats(limit: int = 200) -> dict:
+    """只读列出当前站点侧栏会话（DeepSeek）。虚拟列表只渲染可视项，数量可能少于实际。"""
+    mod = cdp_mod()
+    require_browser()
+    try:
+        sess = mod.Session(_port(), match="deepseek.com", timeout=8)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "why": "没有可用的 DeepSeek 页面：%s" % exc, "items": []}
+    try:
+        raw = sess.eval(_JS_CHATS, 8)
+    finally:
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        items = json.loads(raw or "[]")
+    except ValueError:
+        return {"ok": False, "why": "会话列表解析失败", "items": []}
+    return {"ok": True, "site": SITE, "count": len(items),
+            "items": items[:max(1, int(limit))],
+            "note": "只读；侧栏虚拟列表只渲染可视项"}
+
+
 def _last_reply_text(sess) -> str:
     """优先 DOM→Markdown 序列化（保留标题/列表/代码块），失败再退回 innerText。"""
     for js, to in ((_JS_LAST_MD, 12), (_JS_LAST, 8)):
@@ -407,7 +468,8 @@ def archive(agent_id: str, question: str, reply: str, chat_id: str, waited: floa
     full = paths.data() / rel
     head = ("---\nschema: agentdesk-session/1\nagent: %s\nsite: %s\nchat_id: %s\n"
             "asked_at: %s\nwaited: %s\nstable: %s\n---\n\n"
-            % (agent_id, SITE, chat_id, registry.now(), waited, str(bool(stable)).lower()))
+            % (agent_id, site_of(agent_id), chat_id, registry.now(), waited,
+               str(bool(stable)).lower()))
     body = "## 问\n\n%s\n\n## 答（未经评审，不是结论）\n\n%s\n" % (question.strip(), reply.strip())
     full.parent.mkdir(parents=True, exist_ok=True)
     full.write_text(head + body, encoding="utf-8", newline="\n")
@@ -441,6 +503,89 @@ def to_artifact(agent_id: str, title: str = "", text: str = "", dry: bool = True
 
 # ── 对外动作 ─────────────────────────────────────────────
 
+def _activate_generic(agent, agent_id: str, opener: str, rk: str,
+                      site: str, wait: float) -> dict:
+    """非 DeepSeek：打开站点 → 通用填字/发送 → 按站点绑定（chat_id=site）。"""
+    sess = generic_web.open_site(site, _port())
+    try:
+        before = generic_web.last_reply(sess, site)
+        r = generic_web.send(sess, site, opener)
+        if not r.get("ok"):
+            raise ValueError(r.get("why") or "通用通道开场白发送失败")
+        got = (generic_web.wait_reply(sess, site, before=before, timeout=wait)
+               if wait else {"reply": "", "stable": False, "waited": 0})
+        href = str(sess.eval("location.href", 5) or "")
+    finally:
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001
+            pass
+    cid = site
+    row = registry.bind(agent_id, site=site, mode="web-real", chat_id=cid,
+                        url=href, title=agent.get("name") or agent_id,
+                        role_key=rk, prompt=opener, activated=True,
+                        last_reply=got.get("reply") or "")
+    return {"ok": True, "mode": "active-generic", "id": agent_id, "chat_id": cid,
+            "site": site, "role_key": rk, "press": r.get("via"),
+            "chars": len(opener), "reply": (got.get("reply") or "")[:1200],
+            "stable": got.get("stable"), "waited": got.get("waited"),
+            "bound_at": row.get("bound_at"),
+            "note": "通用站点按站点绑定（chat_id=site）；收件只取最后一条"}
+
+
+def _ensure_generic_ready(agent, agent_id: str, site: str, ch: dict) -> dict:
+    """已绑定的通用站点：确认页面还活着；关了就补开，才算真正「启动就绪」。
+
+    这里不重建会话、不改 chat_id——绑定没坏，坏的只是标签页被人关掉了。
+    曾经的实现只看 chat_id 就短路返回 already，页面关了也谎报「已绑定」，
+    用户点「激活」什么都没发生（2026-11-17 WebBuddy 实测）。故必须先探测页面。
+
+    返回 mode：already（页面在）/ restarted（补开成功）/ unreachable / not-ready。
+    """
+    try:
+        sess = generic_web.open_site(site, _port(), open_if_missing=False)
+    except Exception:  # noqa: BLE001 - 页面没开，下面补开
+        sess = None
+    restarted = sess is None
+    if restarted:
+        try:
+            sess = generic_web.open_site(site, _port(), open_if_missing=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "mode": "unreachable", "id": agent_id, "site": site,
+                    "why": "标签页已关闭且重开失败：%s；确认浏览器以 --remote-debugging-port=%d 启动"
+                           % (str(exc)[:160], _port())}
+    # 补开的标签页 CDP 会话连上时 React 往往还没渲染出输入框（实测 WebBuddy 约需 3 秒）。
+    # 只探一次会误报 not-ready；给一个短轮询，命中即退，首次就命中则零等待（测试即此路径）。
+    h = {}
+    try:
+        deadline = time.time() + (8.0 if restarted else 0.0)
+        while True:
+            h = generic_web.health(sess, site)
+            if h.get("input") or time.time() >= deadline:
+                break
+            time.sleep(0.5)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "mode": "not-ready", "id": agent_id, "site": site,
+                "why": "页面健康检查失败：%s" % str(exc)[:160]}
+    finally:
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001
+            pass
+    name = agent.get("name") or agent_id
+    if not h.get("input"):
+        return {"ok": False, "mode": "not-ready", "id": agent_id, "site": site,
+                "page": h,
+                "why": "%s 页面打开了却找不到输入框：登录态可能失效，请先在浏览器里登录" % name}
+    if restarted:
+        return {"ok": True, "mode": "restarted", "id": agent_id, "chat_id": ch["chat_id"],
+                "site": site, "page": h,
+                "note": "%s 的标签页曾关闭，已自动重开；现在就绪，可直接发消息" % name}
+    return {"ok": True, "mode": "already", "id": agent_id, "chat_id": ch["chat_id"],
+            "site": site, "page": h,
+            "note": "%s 已在岗且页面就绪，可直接发消息" % name}
+
+
 def activate(agent_id: str, prompt: str = "", role_key: str = "", dry: bool = False,
              wait: float = 0) -> dict:
     """新开一个网页版会话并回绑 chat_id。
@@ -448,8 +593,12 @@ def activate(agent_id: str, prompt: str = "", role_key: str = "", dry: bool = Fa
     这是唯一会往网页发消息的动作（dry=True 只返回开场白）。已绑定直接短路，不重复建会话。
     """
     agent = registry.get_agent(agent_id)
+    site = _require_supported(agent_id, "激活")
     ch = registry.get_channel(agent_id)
     if ch.get("chat_id") and ch.get("mode") == "web-real" and not dry:
+        if site != SITE:
+            # 通用站点：已绑定也要确认页面还在，关了就补开（标签页会被人关掉）。
+            return _ensure_generic_ready(agent, agent_id, site, ch)
         return {"ok": True, "mode": "already", "id": agent_id, "chat_id": ch["chat_id"],
                 "note": "已绑定网页版会话；要重建请用 rebuild"}
     rk = role_key or agent.get("role_key") or "gm"
@@ -460,7 +609,9 @@ def activate(agent_id: str, prompt: str = "", role_key: str = "", dry: bool = Fa
         % (agent.get("name") or agent_id, registry.role_name(rk)))
     if dry:
         return {"ok": True, "mode": "dry", "id": agent_id, "role_key": rk,
-                "opener": opener, "chars": len(opener)}
+                "site": site, "opener": opener, "chars": len(opener)}
+    if site != SITE:
+        return _activate_generic(agent, agent_id, opener, rk, site, wait)
 
     sess = new_home_session()
     try:
@@ -496,12 +647,14 @@ def bind_manual(agent_id: str, chat_id: str, url: str = "", title: str = "",
                 role_key: str = "", prompt: str = "") -> dict:
     """人已有会话时手工挂接：只写绑定，不碰浏览器。"""
     registry.get_agent(agent_id)
+    site = _require_supported(agent_id, "手工绑定")
     cid = chat_id_of(chat_id) or str(chat_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", cid):
         raise ValueError("chat_id 形态不对（应为 /a/chat/s/ 后面那段）")
     return {"ok": True, "channel": registry.bind(
-        agent_id, site=SITE, mode="web-real", chat_id=cid,
-        url=url or (CHAT_URL % cid), title=title or agent_id,
+        agent_id, site=site, mode="web-real", chat_id=cid,
+        url=url or (CHAT_URL % cid if site == SITE else ""),
+        title=title or agent_id,
         role_key=role_key, prompt=prompt, activated=True)}
 
 
@@ -517,6 +670,22 @@ def send(agent_id: str, text: str) -> dict:
     ch = registry.get_channel(agent_id)
     if not ch.get("chat_id"):
         raise ValueError("执行体 %s 还没绑定会话：先 activate 或 bind_manual" % agent_id)
+    site = _require_supported(agent_id, "发送")
+    if site != SITE:
+        sess = generic_web.open_site(site, _port())
+        try:
+            r = generic_web.send(sess, site, body)
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not r.get("ok"):
+            raise ValueError(r.get("why") or "通用通道发送失败")
+        registry.touch(agent_id, last_question=body[:500])
+        return {"ok": True, "id": agent_id, "chat_id": ch["chat_id"],
+                "filled": "generic", "press": r.get("via") or "ok",
+                "note": "通用通道已发送；回复请用 send_wait（同步取）或 pull（只读取最后一条）"}
     sess = session_for(ch["chat_id"])
     try:
         filled = sess.eval(_JS_FILL % json.dumps(body, ensure_ascii=False), 20)
@@ -544,6 +713,33 @@ def send_wait(agent_id: str, text: str, wait: float = DEFAULT_WAIT) -> dict:
     ch = registry.get_channel(agent_id)
     if not ch.get("chat_id"):
         raise ValueError("执行体 %s 还没绑定会话" % agent_id)
+    site = _require_supported(agent_id, "发送")
+    if site != SITE:
+        sess = generic_web.open_site(site, _port())
+        t0 = time.time()
+        try:
+            before = generic_web.last_reply(sess, site)
+            r = generic_web.send(sess, site, body)
+            if not r.get("ok"):
+                raise ValueError(r.get("why") or "通用通道发送失败")
+            got = generic_web.wait_reply(sess, site, before=before, timeout=wait)
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        reply = got.get("reply") or ""
+        rel = ""
+        if reply:
+            rel = archive(agent_id, body, reply, ch["chat_id"],
+                          got.get("waited") or 0, bool(got.get("stable")))
+            registry.touch(agent_id, last_reply=reply[:4000])
+        return {"ok": True, "id": agent_id, "chat_id": ch["chat_id"],
+                "filled": "generic", "press": "ok", "reply": reply[:20000],
+                "chars": len(reply), "stable": bool(got.get("stable")),
+                "waited": got.get("waited"), "archived": rel,
+                "elapsed": round(time.time() - t0, 1),
+                "note": "通用通道：只取最后一条助手消息，不重建整段会话"}
     sess = session_for(ch["chat_id"])
     t0 = time.time()
     try:
@@ -578,6 +774,21 @@ def pull(agent_id: str, limit: int = 20000) -> dict:
     ch = registry.get_channel(agent_id)
     if not ch.get("chat_id"):
         raise ValueError("执行体 %s 还没绑定会话" % agent_id)
+    site = _require_supported(agent_id, "拉取")
+    if site != SITE:
+        sess = generic_web.open_site(site, open_if_missing=False)
+        try:
+            reply = generic_web.last_reply(sess, site)
+            href = str(sess.eval("location.href", 5) or "")
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "id": agent_id, "chat_id": ch["chat_id"],
+                "mode": "generic-last", "count": 1 if reply else 0,
+                "chars": len(reply), "text": reply[:limit], "href": href,
+                "note": "通用通道只取最后一条助手消息；需要整段请用站点自身导出"}
     sess = session_for(ch["chat_id"])
     try:
         raw = sess.eval(_JS_PULL, 25)
@@ -618,6 +829,27 @@ def rebuild(agent_id: str) -> dict:
 def health(agent_id: str) -> dict:
     """页面健康度：有没有输入框、有没有消息体。判不出就明说，不编造 online。"""
     ch = registry.get_channel(agent_id)
+    site = site_of(agent_id)
+    if site != SITE:
+        try:
+            sess = generic_web.open_site(site, open_if_missing=False)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "id": agent_id, "why": str(exc)[:200]}
+        try:
+            h = generic_web.health(sess, site)
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        ok = bool(h.get("input"))
+        row = {"ok": ok, "id": agent_id, "chat_id": ch.get("chat_id") or "",
+               "site": site, "page": h, "sending": bool(h.get("busy")),
+               "at": registry.now()}
+        registry.touch(agent_id, health={"state": "ok" if ok else "unknown",
+                                         "at": row["at"], "page": h,
+                                         "sending": row["sending"]})
+        return row
     if not ch.get("chat_id"):
         return {"ok": False, "id": agent_id, "why": "未绑定"}
     try:
@@ -648,15 +880,198 @@ def health(agent_id: str) -> dict:
     return row
 
 
+# ── 只读预检（不发消息、不建会话、不改页面）──────────────────
+def _ev(agent_id: str, kind: str, ok: bool, locator: str = "", quote: str = "",
+        note: str = "", site: str = "") -> dict:
+    """留证旁路：写证据失败不能拖垮主流程（证据是记录，不是前置条件）。"""
+    try:
+        return evidence.add(agent_id, kind, ok, locator=locator, quote=quote,
+                            note=note, site=site)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _wait_ready(sess, timeout: float = 6.0) -> bool:
+    """等页面 `readyState=complete` 再判。
+
+    2026-11-17 实测：连查 4 个 DeepSeek 会话时，前几个标签页还在装载，
+    DOM 读不到输入框，于是把「页面没准备好」误判成「待核」并写进了证据链。
+    预检必须等就绪——**误判成失败比漏判更贵**，它会污染反例库。
+    """
+    deadline = time.time() + max(0.5, timeout)
+    while time.time() < deadline:
+        try:
+            if sess.eval("document.readyState === 'complete'", 4):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def probe_agent(agent_id: str) -> dict:
+    """预检一个执行体：绑定 / 页面可达 / 登录态 / 输入框 / 是否生成中。
+
+    与 health() 的区别：health 只回答「页面元素在不在」，本函数回答
+    「现在能不能发」——复用 sites.assess 的口径，识别游客态、落地页、
+    非对话页，避免把「有输入框」误判成「可发送」。
+    """
+    ch = registry.get_channel(agent_id)
+    at = registry.now()
+    base = {"id": agent_id, "at": at, "mode": "read-only"}
+    site = site_of(agent_id)
+    if site != SITE:
+        try:
+            sess = generic_web.open_site(site, open_if_missing=False)
+        except Exception as exc:  # noqa: BLE001
+            return dict(base, ok=False, chat_id=ch.get("chat_id", ""),
+                        verdict="未打开", input=False, login_btn=False,
+                        sending=False, page={}, risks=[], why=str(exc)[:200])
+        try:
+            h = generic_web.health(sess, site)
+            from . import sites
+            dom = json.loads(sess.eval(sites._PROBE_JS, 8) or "{}")
+            risks = patterns.dom_check(sess, site)
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+        judged = sites.assess({"url": generic_web.site_meta(site)["url"]}, dom)
+        ok = bool(h.get("input")) and not h.get("busy")
+        why = judged["why"] or ("生成中：等这一轮结束再发" if h.get("busy") else "")
+        row = dict(base, ok=ok, chat_id=ch.get("chat_id") or "",
+                   verdict=judged["verdict"],
+                   input=bool(h.get("input")), login_btn=judged["login_btn"],
+                   sending=bool(h.get("busy")), page=h, href=dom.get("href", ""),
+                   why=why, site=site, risks=risks)
+        registry.touch(agent_id, health={"state": "ok" if ok else judged["verdict"],
+                                         "at": at, "page": h,
+                                         "sending": row["sending"], "why": why[:160]})
+        _ev(agent_id, "preflight", ok, locator=str(dom.get("href") or ""),
+            quote=(judged["verdict"] + ("；" + why if why else "")), site=site,
+            note="风险 %d 项：%s" % (len(risks), ",".join(r["code"] for r in risks))
+                 if risks else "无风险")
+        return row
+    if not ch.get("chat_id"):
+        return dict(base, ok=False, chat_id="", verdict="未绑定", input=False,
+                    login_btn=False, sending=False, page={}, risks=[],
+                    why="先 activate 或 bind_manual")
+    try:
+        sess = session_for(ch["chat_id"])
+    except Exception as exc:  # noqa: BLE001 - 浏览器没起要给出可读原因
+        return dict(base, ok=False, chat_id=ch["chat_id"], verdict="页面不可达",
+                    input=False, login_btn=False, sending=False, page={}, risks=[],
+                    why=str(exc)[:200])
+    try:
+        from . import sites          # 延迟导入：避免 web_channel ↔ sites 循环
+        _wait_ready(sess)
+        dom = json.loads(sess.eval(sites._PROBE_JS, 10) or "{}")
+        page = json.loads(sess.eval(_JS_HEALTH, 10) or "{}")
+        sending = bool(sess.eval(_JS_SENDING, 8))
+        if not dom.get("hasInput") and not sending:
+            # 首屏可能还没画完：给一次二次确认，避免把「没画完」判成「不可用」
+            time.sleep(1.5)
+            dom = json.loads(sess.eval(sites._PROBE_JS, 10) or "{}")
+            page = json.loads(sess.eval(_JS_HEALTH, 10) or "{}")
+    except Exception as exc:  # noqa: BLE001
+        return dict(base, ok=False, chat_id=ch["chat_id"], verdict="探测失败",
+                    input=False, login_btn=False, sending=False, page={}, risks=[],
+                    why=str(exc)[:200])
+    finally:
+        try:
+            sess.close()
+        except Exception:  # noqa: BLE001
+            pass
+    # 入口锚点固定用站点首页：绑定里存的是会话 URL，拿它当 entry 会把
+    # 「已在对话页」误判成「落地页」。
+    judged = sites.assess({"url": HOME}, dom)
+    ok = judged["verdict"] == "可用" and not sending
+    why = judged["why"] or ("生成中：等这一轮结束再发" if sending else "")
+    row = dict(base, ok=ok, chat_id=ch["chat_id"], verdict=judged["verdict"],
+               input=judged["input"], login_btn=judged["login_btn"],
+               sending=sending, why=why, page=page, href=dom.get("href", ""),
+               risks=[])
+    registry.touch(agent_id, health={"state": "ok" if ok else judged["verdict"],
+                                     "at": at, "page": page, "sending": sending,
+                                     "why": why[:160]})
+    _ev(agent_id, "preflight", ok, locator=str(dom.get("href") or ""),
+        quote=judged["verdict"] + ("；" + why if why else ""), site=site,
+        note="DeepSeek 走专用实现，不做通用体检")
+    return row
+
+
+def preflight(ids: list = None) -> dict:
+    """批量前置预检：只读探测，不发任何消息。返回可发/被挡两份清单。"""
+    bound = registry.bound_ids("web-real")
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.split(",") if x.strip()]
+    want = [x for x in dict.fromkeys(ids or bound) if x in bound]
+    rows = [probe_agent(i) for i in want]
+    ready = [r["id"] for r in rows if r["ok"]]
+    blocked = [{"id": r["id"], "verdict": r["verdict"], "why": r.get("why", "")}
+               for r in rows if not r["ok"]]
+    return {"ok": bool(rows) and not blocked, "mode": "read-only",
+            "total": len(rows), "ready": len(ready), "ready_ids": ready,
+            "blocked": blocked, "items": rows, "at": registry.now(),
+            "note": "只读探测：不发送、不建会话、不改页面" if rows
+                    else "没有已绑定的网页版执行体：先 activate"}
+
+
+
 # ── 批量派发（后台跑，页面轮询）──────────────────────────
 
-_MANY = {"running": False, "total": 0, "done": 0, "items": [], "question": "",
-         "ids": [], "started_at": "", "finished_at": "", "error": ""}
+_MANY = {"running": False, "requested": 0, "total": 0, "done": 0, "items": [],
+         "skipped": [], "question": "", "ids": [], "started_at": "", "finished_at": "",
+         "error": "", "batch_id": "", "preflight": {}}
 _MANY_LOCK = threading.Lock()
+MANY_MAX_WORKERS = 3
+MANY_RETRY_DELAY = 1.0     # 秒；仅瞬时错误重试，业务错误（无输入框等）不重试
 
 
-def send_many(ids: list, text: str, wait: float = DEFAULT_WAIT, dry: bool = False) -> dict:
-    """并行问多个已绑定执行体同一个问题（最多 3 并发）。"""
+def _many_file(name: str = "latest.json") -> Path:
+    return paths.many_dir() / name
+
+
+def _batch_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _many_save(st: dict, final: bool = False) -> None:
+    """批次状态落盘：latest.json 恒为最近一批；final 时另存一份历史。"""
+    d = paths.many_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    payload = dict(st)
+    payload["saved_at"] = registry.now()
+    body = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp = d / ".latest.tmp"
+    tmp.write_text(body, encoding="utf-8")
+    os.replace(str(tmp), str(d / "latest.json"))
+    if final and st.get("batch_id"):
+        (d / ("%s.json" % st["batch_id"])).write_text(body, encoding="utf-8")
+
+
+def _many_load() -> dict:
+    try:
+        return json.loads(_many_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _transient(exc: Exception) -> bool:
+    """只有连接/超时类错误值得重试；「找不到输入框」重试一百次也没用。"""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    return type(exc).__name__ in ("CDPError", "WebSocketError")
+
+
+def send_many(ids: list, text: str, wait: float = DEFAULT_WAIT, dry: bool = False,
+              preflight_first: bool = True, retries: int = 1) -> dict:
+    """并行问多个已绑定执行体同一个问题。
+
+    2026-11-16 增强：① 默认先做只读预检，游客态/不可达的跳过并记原因；
+    ② 瞬时错误重试（默认 1 次，退避）；③ 批次状态落盘，服务重启仍可查。
+    """
     body = str(text or "").strip()
     if not body:
         raise ValueError("没有问题要问")
@@ -670,43 +1085,91 @@ def send_many(ids: list, text: str, wait: float = DEFAULT_WAIT, dry: bool = Fals
         raise ValueError("没有已绑定网页版会话的执行体可问：先 activate")
     if dry:
         return {"ok": True, "mode": "dry", "ids": want,
+                "preflight": preflight_first, "retries": retries,
                 "note": "会并行真发到这些执行体，并把回复各自落盘"}
+
+    ready, skipped, pf = list(want), [], {}
+    if preflight_first:
+        pf = preflight(want)
+        ready, skipped = list(pf["ready_ids"]), list(pf["blocked"])
+        if not ready:
+            why = "；".join("%s=%s" % (b["id"], b["verdict"]) for b in skipped[:5])
+            raise ValueError("预检未通过，没有可发的执行体：%s" % why)
+
     with _MANY_LOCK:
         if _MANY["running"]:
             raise ValueError("已有一批并行提问在跑：等它完成再看结果")
-        _MANY.update({"running": True, "total": len(want), "done": 0, "items": [],
-                      "question": body[:500], "ids": want, "error": "",
-                      "started_at": registry.now(), "finished_at": ""})
+        _MANY.update({"running": True, "requested": len(want), "total": len(ready),
+                      "done": 0, "items": [], "skipped": skipped,
+                      "question": body[:500], "ids": ready, "error": "",
+                      "started_at": registry.now(), "finished_at": "",
+                      "batch_id": _batch_id(), "preflight": pf})
+        _many_save(_MANY)
 
     def one(aid):
-        try:
-            r = send_wait(aid, body, wait=wait)
-            return {"agent": aid, "ok": True, "chars": r["chars"], "stable": r["stable"],
-                    "waited": r["waited"], "archived": r["archived"],
-                    "reply": (r["reply"] or "")[:4000]}
-        except Exception as exc:  # noqa: BLE001 - 单个失败不拖垮整批
-            return {"agent": aid, "ok": False, "why": str(exc)[:300]}
+        attempts, last = 0, None
+        while attempts <= max(0, int(retries)):
+            attempts += 1
+            try:
+                r = send_wait(aid, body, wait=wait)
+                return {"agent": aid, "ok": True, "chars": r["chars"],
+                        "stable": r["stable"], "waited": r["waited"],
+                        "archived": r["archived"],
+                        "reply": (r["reply"] or "")[:4000], "attempts": attempts}
+            except Exception as exc:  # noqa: BLE001 - 单个失败不拖垮整批
+                last = exc
+                if attempts <= max(0, int(retries)) and _transient(exc):
+                    time.sleep(MANY_RETRY_DELAY * attempts)
+                    continue
+                break
+        return {"agent": aid, "ok": False, "why": str(last)[:300],
+                "attempts": attempts,
+                "transient": bool(last and _transient(last))}
 
     def runner():
         try:
-            with ThreadPoolExecutor(max_workers=min(3, max(1, len(want)))) as ex:
-                for r in ex.map(one, want):
+            with ThreadPoolExecutor(max_workers=min(MANY_MAX_WORKERS,
+                                                    max(1, len(ready)))) as ex:
+                for r in ex.map(one, ready):
                     with _MANY_LOCK:
                         _MANY["items"].append(r)
                         _MANY["done"] += 1
+                        _many_save(_MANY)
         except Exception as exc:  # noqa: BLE001
             with _MANY_LOCK:
                 _MANY["error"] = str(exc)[:300]
         with _MANY_LOCK:
             _MANY["running"] = False
             _MANY["finished_at"] = registry.now()
+            _many_save(_MANY, final=True)
 
     threading.Thread(target=runner, daemon=True).start()
-    return {"ok": True, "mode": "started", "ids": want, "total": len(want)}
+    return {"ok": True, "mode": "started", "ids": ready, "total": len(ready),
+            "requested": len(want), "skipped": skipped}
 
 
 def send_many_status() -> dict:
+    """当前批次；内存空时回落读盘（服务重启/页面刷新后仍能看到上一批）。"""
     with _MANY_LOCK:
         st = json.loads(json.dumps(_MANY, ensure_ascii=False))
+    if not st.get("started_at"):
+        disk = _many_load()
+        if disk:
+            disk["ok"] = True
+            disk["source"] = "disk"
+            return disk
     st["ok"] = True
     return st
+
+
+def many_history(limit: int = 20) -> dict:
+    """历史批次（落盘文件，按时间倒序）。"""
+    files = sorted(paths.many_dir().glob("20*.json"), reverse=True)[:max(1, int(limit))]
+    rows = []
+    for f in files:
+        try:
+            rows.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return {"ok": True, "count": len(rows), "items": rows}
+

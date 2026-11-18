@@ -23,6 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_V1 = Path("L:/githubworkspace/云匠矩阵-V1.0/协同开发-CD/tools/adminconsole.py")
 AD = ROOT / "src" / "agentdesk" / "web_channel.py"
 
+#: 允许「本工程比 V1 多」的常量：只接受**新增能力**，且必须写明理由。
+#: 继承来的常量仍然逐字比对——多出来的不能成为改动 V1 逻辑的借口。
+EXTRA_OK = {
+    "_JS_CHATS": "AD 新增：读会话列表（web_chats），V1 元工具无此能力",
+}
+
 
 def js_consts(path: Path) -> dict:
     out = {}
@@ -67,8 +73,12 @@ def main() -> int:
     print("\n  V1 常量 %d 个，本工程 %d 个" % (len(v1), len(ad)))
     missing, extra = sorted(set(v1) - set(ad)), sorted(set(ad) - set(v1))
     problems = []
-    if missing or extra:
-        problems.append("常量名集合不一致：缺 %s / 多 %s" % (missing, extra))
+    undeclared = [k for k in extra if k not in EXTRA_OK]
+    if extra and not undeclared:
+        for k in extra:
+            print("  [PASS] %-16s 新增（已声明）：%s" % (k, EXTRA_OK[k]))
+    if missing or undeclared:
+        problems.append("常量名集合不一致：缺 %s / 未声明的新增 %s" % (missing, undeclared))
 
     for k in sorted(set(v1) & set(ad)):
         same_raw = v1[k] == ad[k]

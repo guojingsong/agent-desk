@@ -21,13 +21,16 @@ import argparse
 import hmac
 import ipaddress
 import json
+import os
 import secrets
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import api_channel, paths, registry, state, web_channel
+from . import (api_channel, catalog, evidence, parsers, paths, patterns,
+               registry, settings, state, web_channel)
 
 MAX_BODY = 65536
 
@@ -53,9 +56,143 @@ def act_agent_save(params: dict) -> dict:
         "id": _p(params, "id"), "name": _p(params, "name"),
         "role_key": _p(params, "role_key"), "model": _p(params, "model"),
         "site": _p(params, "site") or "deepseek",
+        "kind": params.get("kind") or "web",
+        "vendor": _p(params, "vendor"),
+        "instance_of": _p(params, "instance_of"),
         "capabilities": params.get("capabilities") or [],
+        "functions": params.get("functions") or [],
         "status": _p(params, "status") or "active", "note": _p(params, "note"),
     })}
+
+
+def act_agent_update(params: dict) -> dict:
+    """局部更新：状态 / 类型 / 分身归属 / 特别功能 / 约束。未给的字段不动。"""
+    aid = str(_p(params, "id"))
+    fields = {k: params[k] for k in
+              ("status", "kind", "vendor", "instance_of", "functions",
+               "role_key", "name", "note", "capabilities")
+              if k in params and params[k] is not None}
+    if not fields:
+        raise ValueError("没有要更新的字段")
+    return {"ok": True, "agent": registry.update_agent(aid, **fields)}
+
+
+def act_settings_get(params: dict) -> dict:
+    return settings.load(str(_p(params, "id")))
+
+
+def act_settings_save(params: dict) -> dict:
+    aid = str(_p(params, "id"))
+    data = {
+        "special": params.get("special") or [],
+        "params": params.get("params") or {},
+        "limits": params.get("limits") or {},
+        "note": params.get("note") or "",
+    }
+    return {"ok": True, "settings": settings.save(aid, data)}
+
+
+def act_agent_clone(params: dict) -> dict:
+    """按已有执行体生成一个分身：复制角色/类型/能力/设定，instance_of 指向基础体。"""
+    base = registry.get_agent(str(_p(params, "base")))
+    new_id = str(_p(params, "id"))
+    if not new_id:
+        raise ValueError("分身必须有新 id")
+    src = settings.load(base["id"])
+    row = registry.save_agent({
+        "id": new_id,
+        "name": _p(params, "name") or (base["name"] + " 分身"),
+        "role_key": base["role_key"], "model": base["model"], "site": base["site"],
+        "kind": base["kind"], "vendor": base["vendor"],
+        "instance_of": base.get("instance_of") or base["id"],
+        "capabilities": base.get("capabilities") or [],
+        "functions": base.get("functions") or [],
+        "status": "standby", "note": "由 %s 复制（分身）" % base["id"],
+    })
+    settings.save(new_id, {"special": src.get("special") or [],
+                           "params": src.get("params") or {},
+                           "limits": src.get("limits") or {},
+                           "note": src.get("note") or ""})
+    return {"ok": True, "agent": row, "base": base["id"]}
+
+
+def act_api_agent_add(params: dict) -> dict:
+    """界面新建 API 执行体：先入名册，再尝试切 API 通道；无 key 时如实回报，不删名册。"""
+    aid = str(_p(params, "id"))
+    model = str(_p(params, "model") or "deepseek-chat")
+    row = registry.save_agent({
+        "id": aid, "name": _p(params, "name") or aid,
+        "role_key": _p(params, "role_key") or "dev",
+        "model": model, "site": "api", "kind": "api", "vendor": "deepseek",
+        "capabilities": params.get("capabilities") or ["chat"],
+        "status": "active", "note": _p(params, "note") or "API 执行体（界面新建）",
+    })
+    try:
+        ch = api_channel.activate(aid, model=model)
+        return {"ok": True, "agent": row, "api": ch}
+    except ValueError as exc:
+        return {"ok": True, "agent": row,
+                "api": {"ok": False, "why": str(exc)[:200],
+                        "note": "名册已建；设置 DEEPSEEK_API_KEY 后再切 API 通道"}}
+
+
+def act_web_chats(params: dict) -> dict:
+    return web_channel.list_chats(int(_p(params, "limit") or 200))
+
+
+def act_catalog(params: dict) -> dict:
+    return {"ok": True, "sites": catalog.all_sites(),
+            "verified": catalog.verified_ids()}
+
+
+def act_parser_get(params: dict) -> dict:
+    return parsers.load(str(_p(params, "site")))
+
+
+def act_parser_save(params: dict) -> dict:
+    site = str(_p(params, "site"))
+    data = {"selectors": params.get("selectors") or {},
+            "note": params.get("note") or ""}
+    return {"ok": True, "parser": parsers.save(site, data)}
+
+
+def act_parser_probe(params: dict) -> dict:
+    return parsers.probe(str(_p(params, "site")),
+                         int(_p(params, "port") or 0))
+
+
+def act_parsers_list(params: dict) -> dict:
+    return {"ok": True, "items": parsers.summary()}
+
+
+def act_evidence_list(params: dict) -> dict:
+    aid = str(_p(params, "id"))
+    if not aid:
+        return {"ok": True, "items": evidence.all_summaries()}
+    return {"ok": True, "id": aid, "summary": evidence.summary(aid),
+            "items": evidence.list_for(aid, limit=int(_p(params, "limit") or 50))}
+
+
+def act_evidence_add(params: dict) -> dict:
+    """人工补一条证据（比如在页面上看到回复但没走通道）。
+
+    `ok` 必须显式给：不接受「默认成功」——那会让证据链变成许愿池。
+    """
+    if "ok" not in params or not isinstance(params.get("ok"), bool):
+        raise ValueError("evidence_add 必须显式给 ok=true/false")
+    row = evidence.add(str(_p(params, "id")), str(_p(params, "kind") or "manual"),
+                       params["ok"], locator=str(_p(params, "locator")),
+                       quote=str(_p(params, "quote")),
+                       note=str(_p(params, "note")),
+                       site=str(_p(params, "site")))
+    return {"ok": True, "evidence": row,
+            "summary": evidence.summary(str(_p(params, "id")))}
+
+
+def act_patterns_list(params: dict) -> dict:
+    return {"ok": True, "items": patterns.all_patterns()}
+
+
 
 
 def act_web_activate(params: dict) -> dict:
@@ -97,20 +234,68 @@ def act_web_health(params: dict) -> dict:
     return web_channel.health(str(_p(params, "id")))
 
 
+def act_web_preflight(params: dict) -> dict:
+    ids = params.get("ids") or []
+    return web_channel.preflight(ids if isinstance(ids, list) else str(ids))
+
+
 def act_artifact_write(params: dict) -> dict:
     return web_channel.to_artifact(str(_p(params, "id")), title=str(_p(params, "title")),
                                    text=str(_p(params, "text")),
                                    dry=_bool(params, "dry", True))
 
 
+# 只读预览：白名单是 data/ 下的三个落盘目录，别的一律不读。
+PREVIEW_DIRS = ("artifacts", "sessions", "trace")
+PREVIEW_MAX_BYTES = 1024 * 1024
+
+
+def act_file_read(params: dict) -> dict:
+    """只读预览一个落盘文件（产物 / 会话 / 痕迹）。
+
+    三道限制缺一不可：
+      ① 目录白名单：解析后必须落在 data/{artifacts,sessions,trace} 之下；
+      ② resolve 后再判：`../`、符号链接都按真实路径算，逃不出去；
+      ③ 大小上限：超过 1 MiB 不返回，避免一个预览把服务拖住。
+    不做扩展名白名单——按目录授权比按扩展名更可靠。
+    """
+    rel = str(_p(params, "path") or "").strip()
+    if not rel:
+        raise ValueError("缺少 path")
+    root = paths.root().resolve()
+    cand = Path(rel)
+    if not cand.is_absolute():
+        norm = rel.replace("\\", "/")
+        cand = (root / rel) if norm.startswith("data/") else (root / "data" / rel)
+    rp = cand.resolve()
+    allowed = [(root / "data" / d).resolve() for d in PREVIEW_DIRS]
+    inside = any(rp == d or str(rp).startswith(str(d) + os.sep) for d in allowed)
+    if not inside:
+        raise ValueError("只允许读取 data/artifacts、data/sessions、data/trace 下的文件")
+    if not rp.is_file():
+        raise ValueError("文件不存在")
+    size = rp.stat().st_size
+    if size > PREVIEW_MAX_BYTES:
+        raise ValueError("文件超过 1 MiB，不预览（大小 %d 字节）" % size)
+    text = rp.read_text(encoding="utf-8", errors="replace")
+    return {"ok": True, "name": rp.name, "bytes": size,
+            "rel": str(rp.relative_to(root)).replace("\\", "/"), "text": text}
+
+
 def act_many_send(params: dict) -> dict:
     return web_channel.send_many(params.get("ids") or [], str(_p(params, "text")),
                                  wait=float(_p(params, "wait") or web_channel.DEFAULT_WAIT),
-                                 dry=_bool(params, "dry", False))
+                                 dry=_bool(params, "dry", False),
+                                 preflight_first=_bool(params, "preflight", True),
+                                 retries=int(_p(params, "retries") or 1))
 
 
 def act_many_status(params: dict) -> dict:
     return web_channel.send_many_status()
+
+
+def act_many_history(params: dict) -> dict:
+    return web_channel.many_history(int(_p(params, "limit") or 20))
 
 
 def act_api_status(params: dict) -> dict:
@@ -145,6 +330,20 @@ def act_loop_runs(params: dict) -> dict:
 
 ACTIONS = {
     "agent_save": act_agent_save,
+    "agent_update": act_agent_update,
+    "agent_clone": act_agent_clone,
+    "agent_settings": act_settings_get,
+    "agent_settings_save": act_settings_save,
+    "api_agent_add": act_api_agent_add,
+    "catalog": act_catalog,
+    "evidence_list": act_evidence_list,
+    "evidence_add": act_evidence_add,
+    "patterns_list": act_patterns_list,
+    "parser_get": act_parser_get,
+    "parser_save": act_parser_save,
+    "parser_probe": act_parser_probe,
+    "parsers_list": act_parsers_list,
+    "web_chats": act_web_chats,
     "web_activate": act_web_activate,
     "web_bind": act_web_bind,
     "web_unbind": act_web_unbind,
@@ -153,9 +352,12 @@ ACTIONS = {
     "web_pull": act_web_pull,
     "web_rebuild": act_web_rebuild,
     "web_health": act_web_health,
+    "web_preflight": act_web_preflight,
     "artifact_write": act_artifact_write,
+    "file_read": act_file_read,
     "many_send": act_many_send,
     "many_status": act_many_status,
+    "many_history": act_many_history,
     "api_status": act_api_status,
     "api_activate": act_api_activate,
     "api_restore": act_api_restore,
@@ -230,6 +432,17 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         tab = (q.get("tab", [""])[0] or "")[:2]
         aid = q.get("a", [""])[0]
+        if u.path.startswith("/api/health"):
+            st = state.build(probe=False, writable=False)
+            return self._json(200, {
+                "ok": True, "app": "元工具-AgentDesk", "at": registry.now(),
+                "pid": os.getpid(), "port": self.server.server_address[1],
+                "source_sha": getattr(self.server, "desk_source_sha", ""),
+                "agents": st["counts"]["agents"],
+                "bound_web": st["counts"]["bound_web"],
+                "bound_api": st["counts"]["bound_api"],
+                "readonly": not self.allow_write,
+            })
         if u.path.startswith("/api/state"):
             return self._json(200, state.build(tab=tab, agent_id=aid,
                                                writable=self.allow_write))
@@ -267,11 +480,21 @@ def make_server(host: str = "127.0.0.1", port: int = 8791, token: str = "",
                 allow_write: bool = True, lan: bool = False) -> ThreadingHTTPServer:
     if lan and not token:
         raise ValueError("--lan 必须同时给 --token：否则局域网内任何人都能写")
-    srv = ThreadingHTTPServer((host, port), Handler)
+
+    class DeskServer(ThreadingHTTPServer):
+        #: 关键：不允许两个进程绑同一端口。
+        #: Windows 下 `SO_REUSEADDR` 会让第二个实例「看似启动成功、请求仍被旧进程接走」，
+        #: 2026-11-17 本工程实测出现过两个 8791 进程，范例库 README 也记过同款假启动。
+        allow_reuse_address = False
+        daemon_threads = True
+
+    srv = DeskServer((host, port), Handler)
     srv.desk_token = token
     srv.desk_allow_write = bool(allow_write)
     srv.desk_lan = bool(lan)
-    srv.daemon_threads = True
+    #: 必须是「启动那一刻」的快照，不能在 health 里实时调 paths.source_sha()——
+    #: 否则改了磁盘代码后，旧进程会当场重算成新指纹，门禁永远绿灯（假启动检测失效）。
+    srv.desk_source_sha = paths.source_sha()
     return srv
 
 

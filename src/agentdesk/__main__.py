@@ -186,6 +186,38 @@ def selftest() -> int:
             ck(rc_sites == 0, "共用站点真值（管理端）：判定 / 读写 / 拒绝非法", "明细见上")
         except Exception as exc:                      # noqa: BLE001
             ck(False, "共用站点真值（管理端）", "%s: %s" % (type(exc).__name__, exc))
+
+        # 17. 执行体设定：往返 + 非法拒绝（负对照）
+        from . import settings as settings_mod
+        settings_mod.save("qa-1", {"special": ["先给结论"],
+                                   "params": {"temperature": 0.2},
+                                   "limits": {"concurrency": 2}})
+        s = settings_mod.load("qa-1")
+        ck(s["exists"] and s["special"] == ["先给结论"]
+           and s["limits"]["concurrency"] == 2, "执行体设定往返（特殊设定/限额）")
+        try:
+            settings_mod.save("qa-1", {"params": {"temperature": 9}})
+            ck(False, "非法设定应拒绝")
+        except ValueError:
+            ck(True, "非法设定拒绝（负对照）")
+
+        # 18. 角色目录对齐 V1（分身码 / 三脑 / 层级）
+        roles = {r["key"]: r for r in registry.role_catalog()}
+        ck(roles.get("board", {}).get("title") == "CC-USER"
+           and roles.get("dev", {}).get("brain") == "做"
+           and roles.get("gm", {}).get("level") == 1,
+           "角色目录对齐 V1（title/brain/level）")
+
+        # 19. 站点解析方式：9 类默认值 + 脚本型选择器拒绝
+        from . import parsers as parsers_mod
+        p = parsers_mod.load("kimi")
+        ck(len(p["selectors"]) == 9 and p["selectors"]["input"][0] == "textarea",
+           "站点解析默认值齐全（9 类选择器）")
+        try:
+            parsers_mod.save("kimi", {"selectors": {"reply": ["javascript:alert(1)"]}})
+            ck(False, "脚本型选择器应拒绝")
+        except ValueError:
+            ck(True, "脚本型选择器拒绝（负对照）")
     finally:
         if old_root is None:
             os.environ.pop(paths.ENV_ROOT, None)
@@ -248,6 +280,14 @@ def main(argv: list = None) -> int:
     ap.add_argument("--state", action="store_true", help="打印完整状态 JSON")
     ap.add_argument("--bind", metavar="ID", help="手工绑定：--bind <id> --chat-id <chat_id>")
     ap.add_argument("--unbind", metavar="ID", help="解除绑定（不删名册）")
+    ap.add_argument("--preflight", nargs="?", const="", metavar="IDS",
+                    help="只读预检（不发消息）：可给逗号分隔的 id，留空=全部已绑定")
+    ap.add_argument("--evidence", nargs="?", const="", metavar="IDS",
+                    help="证据态：给 id 看该执行体证据链，留空=全部汇总")
+    ap.add_argument("--patterns", action="store_true", help="列出失败模式库（PAT-xx）")
+    ap.add_argument("--enroll", action="store_true",
+                    help="把现有智能体纳入管理面（幂等；配合 --dry 先看清单）")
+    ap.add_argument("--dry", action="store_true", help="配合 --enroll：只列待建项，不写盘")
     ap.add_argument("--chat-id", default="", help="配合 --bind：网页会话 id 或完整 URL")
     ap.add_argument("--url", default="", help="配合 --bind：会话 URL，留空则由 chat_id 推出")
     ap.add_argument("--title", default="", help="配合 --bind：会话标题")
@@ -282,6 +322,39 @@ def main(argv: list = None) -> int:
         return cmd_bind(a.bind, a.chat_id, a.url, a.title)
     if a.unbind:
         return cmd_unbind(a.unbind)
+    if a.evidence is not None:
+        from . import evidence
+        ids = [x.strip() for x in str(a.evidence or "").split(",") if x.strip()]
+        if not ids:
+            out = {"ok": True, "items": evidence.all_summaries()}
+        else:
+            out = {"ok": True, "items": {
+                i: {"summary": evidence.summary(i),
+                    "records": evidence.list_for(i, limit=20)} for i in ids}}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    if a.patterns:
+        from . import patterns
+        print(json.dumps({"ok": True, "items": patterns.all_patterns()},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if a.preflight is not None:
+        try:
+            out = web_channel.preflight(a.preflight)
+        except Exception as exc:  # noqa: BLE001 - 预检失败要给可读原因，不抛栈
+            print(json.dumps({"ok": False, "why": "%s: %s" % (type(exc).__name__, exc)},
+                             ensure_ascii=False, indent=2))
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out["ok"] else 1
+    if a.enroll:
+        sys.path.insert(0, str(paths.root() / "tools"))
+        try:
+            import enroll_agents
+        except Exception as exc:  # noqa: BLE001
+            print("无法加载纳管脚本 tools/enroll_agents.py：%s" % exc)
+            return 2
+        return enroll_agents.main(["--dry"] if a.dry else [])
     if a.serve:
         from . import server
         # --lan 只认显式 --token：自动生成的令牌没人知道，等于网段内谁都能写。

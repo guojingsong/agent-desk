@@ -152,8 +152,28 @@ def main() -> int:
     html = ui.render(state.build(probe=False), token="tk-check")
     print("  页面骨架 %d 字节" % len(html.encode("utf-8")))
 
-    with tempfile.TemporaryDirectory(prefix="agentdesk-frontend-") as td:
-        tmp = Path(td)
+    # Windows 上无头浏览器/杀软会短暂占住 profile 子目录，TemporaryDirectory 退出时
+    # 常以 WinError 5/32/145 失败——那是清理抖动，不是页面缺陷。显式 mkdtemp +
+    # 退避清理；只容忍这三种占用错误，其他异常照常抛出，绝不吞。
+    def _cleanup_temp(path: Path) -> None:
+        for attempt in range(4):
+            try:
+                shutil.rmtree(path)
+                return
+            except OSError as exc:
+                win = getattr(exc, "winerror", None)
+                if win in (5, 32, 145) and attempt < 3:
+                    import time
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                if win in (5, 32, 145):
+                    print("  [WARN] 临时目录清理被占用，放弃：%s（不影响验收结论）" % exc)
+                    return
+                raise
+
+    td = tempfile.mkdtemp(prefix="agentdesk-frontend-")
+    tmp = Path(td)
+    try:
         static_checks(html)
         node_check(html, tmp)
         if a.browser:
@@ -167,6 +187,8 @@ def main() -> int:
                 print("  [SKIP] 快照文件不存在，跳过（先跑 tools/make_snapshot.py）")
         else:
             print("  [SKIP] 未加 --browser，跳过实渲染（未测，不算通过）")
+    finally:
+        _cleanup_temp(tmp)
 
     bad = RESULTS.count(False)
     print("\n通过 %d 项，失败 %d 项" % (len(RESULTS) - bad, bad))

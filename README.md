@@ -29,10 +29,16 @@ AgentDesk 是「智能体通道管理台」（管活由谁发出、发出后回�
 | 能力 | 实现 | 对应 V1.0 action |
 |---|---|---|
 | 执行体名册 | 名册文件（front-matter）+ 角色目录 | `list_agents` / `role_catalog` |
+| 类型与分身 | 对齐 V1：board/gm/arch/pm/dev/doc/qa，`title`=CC-*-INST 分身码，`brain`=思/做/省；支持 `instance_of` 多分身 | — |
+| 状态与设定 | 在岗/待命/暂停/离线；特殊设定、特别功能、温度、max_tokens、并发与日限额（`data/settings/`） | — |
+| 全量纳管 | 现有 DeepSeek 会话、站点目录、pro5 组合体、WorkBuddy/马维斯分身，幂等登记 | — |
+| 站点解析管理 | 20 站点 × 9 类选择器（input/send/reply/busy/new_chat/session_item/stop/file_input/toggle）；站点覆盖存 `data/parsers/`，只读探测命中数 | pro5 `adapters/generic.py` 同口径 |
+| 通用收发通道 | 非 DeepSeek 站点按 `parsers` 选择器填字/发送/收件；发送以「输入框清空」为唯一判据（placeholder 占位不算残留），收件只取最后一条助手消息 | 已真发验证 2 站有归档硬证据（豆包、WebBuddy）；WebBuddy 用 `Input.insertText`+真实 Enter 真发 3 轮（发送键 disabled 是假信号，见 PAT-13，归档 `docs/WebBuddy-3轮讨论-2026-11-17.md`）；另 7 站为会话内只读确认（元宝/智谱/秘塔/天工/通义/星火/360），**不算 verified**；其余未验证 |
 | 网页版会话绑定 | 新开标签页 → 发开场白 → 等 chat_id → 落绑定 | `ds_map_bind` / `project_activate` |
 | 网页版发件 | 写入输入框 → 触发发送 → 回读确认 | `ds_chat` / `chat_send` |
 | 网页版收件 | 定稿检测 + 稳定窗口 + 超时返回 `stable=false` | `ds_chat_wait` / `chat_pull` |
-| 批量派发 | 多会话并发 + 进度轮询 | `ds_chat_many` / `ds_chat_many_status` |
+| 只读预检 | 绑定/可达/登录态/输入框/生成中，**不发送**；游客态与不可达直接挡下 | — |
+| 批量派发 | 预检跳过不可用 → 多会话并发 → 瞬时错误重试 → 批次落盘可查 | `ds_chat_many` / `ds_chat_many_status` |
 | 会话重建 | 标签页失联后重建并回绑 | `ds_session_rebuild` |
 | 产物落盘 | 回复正文写文件，带 sha256 | `ds_to_artifact` |
 | API 通道 | 通道状态 / 激活 / 退回网页版 | `api_status` / `api_activate` / `api_restore_web` |
@@ -76,21 +82,29 @@ print(bad);sys.exit(1 if bad else 0)"
 agent-desk/
 ├── README.md              本文件
 ├── 00-事实录.md           项目真值入口（决定 / 卡况 / 证据）
+├── agentdesk.json         产品级配置（API key 文件路径引用，不存密钥）
 ├── project.json           元工具可识别的项目描述（rhgc-project/1）
 ├── src/agentdesk/
 │   ├── paths.py           根目录与数据路径（唯一口径）
-│   ├── registry.py        名册 + 通道绑定
+│   ├── registry.py        名册 + 通道绑定（V1 角色/类型/分身）
+│   ├── catalog.py         网页版站点目录（20 站点，仅分类与地址）
+│   ├── parsers.py         站点解析方式（9 类选择器 + 覆盖 + 只读探测）
+│   ├── patterns.py        失败模式库 PAT-01..12（9 类坑 + 5 项只读 DOM 体检）
+│   ├── evidence.py        执行体证据链（三态 verified/seed/rejected，由数据派生）
+│   ├── generic_web.py     非 DeepSeek 通用收发（按解析配置）
+│   ├── settings.py        执行体设定（特殊设定/参数/限额）
 │   ├── cdp.py             纯标准库 WebSocket / CDP 客户端
 │   ├── web_channel.py     网页版会话通道
 │   ├── api_channel.py     API 通道 + 受围栏 agent loop
 │   ├── state.py           只读投影
 │   ├── server.py          HTTP 服务与三道闸
-│   ├── ui.py              单页管理界面
+│   ├── ui.py              单页管理台（侧栏导航 + Ctrl+K 命令面板 + P0/P1/P2 驾驶舱 + 抽屉分页）
 │   └── __main__.py        CLI 入口
 ├── tests/                 全离线测试（mock CDP，不联网）
-├── tools/                 可复跑验收：make_snapshot / e2e_coldstart / check_frontend / verify_selectors
-├── data/                  运行态真值：agents/ channels.json artifacts/ trace/
-├── collab/slices/         施工期卡池（AD-01..05 全部 review，未签收）
+├── tools/                 可复跑验收：audit（统一门禁）/ make_snapshot / e2e_coldstart /
+│                          check_frontend / verify_selectors / backfill_evidence / enroll_agents
+├── data/                  运行态真值：agents/ channels.json artifacts/ trace/ many/ settings/ parsers/
+├── collab/slices/         施工期卡池（AD-01..08 全部 review，未签收）
 ├── deliverables/          成品与验收证据
 └── docs/                  设计与迁移说明
 ```
@@ -104,6 +118,15 @@ python -m agentdesk --selftest              # 离线自检，不需要浏览器�
 python -m agentdesk --list                  # 名册与绑定的只读视图
 python -m agentdesk --state                 # 完整状态 JSON（页面同源数据）
 python -m agentdesk --bind dev-1 --chat-id abc-123_XY   # 手工挂接已有会话
+python -m agentdesk --preflight              # 只读预检全部已绑定执行体（不发消息）
+python -m agentdesk --preflight dev-1,qa-1   # 只读预检指定执行体
+python -m agentdesk --evidence                # 证据态汇总（verified/seed/rejected）
+python -m agentdesk --evidence web-doubao     # 单个执行体的证据链
+python -m agentdesk --patterns                # 失败模式库 PAT-xx
+python tools\audit.py                        # 统一门禁：17 项，红灯非零退出
+python tools\audit.py --quick                # 跳过 pytest/e2e（更快，不算全绿）
+python -m agentdesk --enroll --dry           # 纳管清单（不写盘）
+python -m agentdesk --enroll                 # 幂等纳管现有智能体
 python -m agentdesk --unbind dev-1         # 解除绑定，不删名册
 python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1）
 python -m agentdesk --serve --read-only     # 只读管理台：投影 writable=false
@@ -129,7 +152,8 @@ python tools/verify_selectors.py            # 选择器与 V1.0 静态一致性�
 - 服务默认只绑 `127.0.0.1`；`--lan` 必须同时给 `--token`，且未带令牌的页面对局域网只读。
 - `POST /api/action` 校验 `X-Console-Token` 与 `Host`，失败一律 403，不回显内部错误。
 - agent loop 的写盘只能落在 `--allow-write` 指定的前缀内；命令只允许白名单前缀。
-- 密钥只从 `DEEPSEEK_API_KEY` 读取；页面与痕迹中永不出现密钥原文。
+- 密钥只从 `DEEPSEEK_API_KEY`、工程根 `.env` 或 `agentdesk.json [api].key_file`
+  显式引用的外部 `.env` 读取；**不复制密钥**，页面与痕迹中永不出现密钥原文。
 
 ## 8. 验收判据（可跑，不写「评审通过」）
 
@@ -143,5 +167,14 @@ python tools/verify_selectors.py            # 选择器与 V1.0 静态一致性�
 | AC-06 | `--lan` 且未给 `--token` | 启动即报错退出，不静默放开 |
 | AC-07 | `--bind` → `--list` → `--unbind` | 绑定可见、解绑不删名册；缺 `--chat-id` 时 rc=2 |
 | AC-08 | `--serve --read-only` 后 `GET /api/state` | `writable=false`，且 POST 一律 403 `why=read-only` |
-| AC-09 | `python tools/check_frontend.py --browser` | 服务页与快照均无 JS 运行时异常，徽章/计数/名册由 JS 填入 DOM（19 项 PASS） |
+| AC-09 | `python tools/check_frontend.py --browser` | 服务页与快照均无 JS 运行时异常，徽章/计数/名册由 JS 填入 DOM（19 项 PASS）；另有真实交互校验：KPI 联动筛选后的计数与 `/api/state` 真值一致 |
 | AC-10 | `python tools/verify_selectors.py` | 6 个 `_JS_*` 常量去注释后与 V1.0 逐字一致；常量名集合相等 |
+| AC-11 | `python -m agentdesk --preflight` | 只读：返回每人的 `verdict/why`，不发送任何消息；无绑定时 `ok=false` + 明确说明，rc=1 |
+| AC-12 | `python -m agentdesk --enroll --dry` → `--enroll` → 再 `--dry` | 首轮列出待建项；落盘后再跑待建为 0（幂等）；DeepSeek 会话按 chat_id 去重 |
+| AC-13 | `agent_settings_save` → `agent_settings` | 特殊设定/参数/限额往返一致；温度越界、未知参数键被拒（负对照） |
+| AC-14 | `parser_save` → `parser_get` → `parser_probe` | 站点覆盖与默认值合并；未知键/空选择器/`javascript:` 被拒；探测只读（不点/不发/不滚动） |
+| AC-15 | `agentdesk.json [api].key_file` → `api_status` | `configured=true`、`source=file`；投影不含明文/掩码/长度；真实 `chat/completions` 返回 |
+| AC-16 | `pytest -k generic_site` | 非 DeepSeek 站点按解析配置发送/收件；发不出去报 stuck，不伪装成功 |
+| AC-17 | `pytest -k placeholder` | 输入框只剩 placeholder（Slate/ProseMirror 子节点）判为已清空；负向对照：声明无占位时必须判 stuck |
+| AC-18 | `pytest -k evidence` | 三态派生：预检=seed、真发带原文=verified、最近失败=rejected；**真发无原文只能算 seed**（负向对照，防注水） |
+| AC-19 | `python tools/audit.py` | 17 项 unified gate：名册合法 / active 有证据 / 证据不悬空 / verified 带原文 / 模式卡完整且引用不悬空 / 解析无空组 / **README 站数=证据站数** / 自检 / 零依赖 / 前端 / 选择器 / e2e / pytest / 服务指纹 |

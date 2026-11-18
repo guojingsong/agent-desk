@@ -21,7 +21,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agentdesk import api_channel, paths, registry, state, ui, web_channel  # noqa: E402
+from agentdesk import (api_channel, catalog, evidence, parsers, paths, patterns,  # noqa: E402
+                      registry, state, ui, web_channel)
 from agentdesk import server as srv  # noqa: E402
 
 
@@ -32,6 +33,14 @@ def env(tmp_path, monkeypatch):
     """每个用例一个临时根：不碰用户真实 data/。"""
     monkeypatch.setenv(paths.ENV_ROOT, str(tmp_path))
     paths.ensure()
+    with web_channel._MANY_LOCK:               # 批次状态是模块级，用例间必须隔离
+        web_channel._MANY.update({
+            "running": False, "requested": 0, "total": 0, "done": 0,
+            "items": [], "skipped": [], "question": "", "ids": [],
+            "started_at": "", "finished_at": "", "error": "",
+            "batch_id": "", "preflight": {}})
+    FakeSession.instances = []
+    FakeSession.login_btn = False
     registry.save_agent({"id": "dev-1", "name": "开发一号", "role_key": "dev",
                          "model": "deepseek-chat", "capabilities": ["code"],
                          "note": "只改 data/work 内的文件"})
@@ -43,19 +52,57 @@ class FakeSession:
 
     url = "https://chat.deepseek.com/a/chat/s/fakechat123456"
     reply = "结论：按计划推进。\n\n```py\nprint(1)\n```"
+    login_btn = False          # 预检用：True 模拟游客态
+    instances = []
 
     def __init__(self, port=9222, ws_url="", timeout=8.0, match=""):
         self.port, self.match, self.closed = port, match, False
         self.filled = ""
+        self.value = ""
         self.pressed = 0
+        FakeSession.instances.append(self)
 
     def eval(self, expr, timeout=0):
         e = str(expr)
+        if "const ins" in e and "el.focus()" in e and "text =" not in e:  # 通用聚焦+清空
+            self.value = ""
+            return "ok"
+        if "const ins" in e and "text =" in e and "innerText = text" in e:
+            import re as _re
+            m = _re.search(r'text = ("(?:[^"\\]|\\.)*")', e)
+            self.value = json.loads(m.group(1)) if m else ""
+            return "ok"
+        if "const snd" in e and "return 'clicked'" in e:        # 通用点发送
+            self.pressed += 1
+            self.value = ""
+            return "clicked"
+        if "const ins" in e and "el.value != null" in e:        # 通用读输入框
+            return self.value
+        if "isThought" in e:                                    # 通用最后一条回复
+            return self.reply
+        if "return true" in e and "querySelector(s)" in e:      # 通用 busy
+            return False
+        if 'a[href*="/a/chat/s/"]' in e and "seen" in e:      # 会话列表
+            return json.dumps([{"id": "fakechat123456", "title": "测试会话"}])
+        if "const cfg" in e and "querySelectorAll(s)" in e:    # 解析探测
+            return json.dumps({"href": self.url, "groups": {
+                "input": [{"sel": "textarea", "n": 1, "sample": ""}],
+                "reply": [{"sel": "div.x", "n": 0, "sample": ""}]}})
+        if "loginBtn" in e:                                    # 只读预检（先于 href 判定）
+            return json.dumps({"href": self.url, "hasInput": True,
+                               "loginBtn": bool(self.login_btn),
+                               "hints": [""]})
         if "location.href" in e:
             return self.url
+        if "setItem" in e or "localStorage" in e:
+            return ""
         if "setter.call" in e or "innerText = txt" in e:      # 填表
             self.filled = e
             return "textarea"
+        if "loginBtn" in e:                                    # 只读预检
+            return json.dumps({"href": self.url, "hasInput": True,
+                               "loginBtn": bool(self.login_btn),
+                               "hints": [""]})
         if "walk(el)" in e:                                    # DOM→Markdown
             return self.reply
         if "ds-virtual-list-visible-items" in e and "last" in e:
@@ -67,6 +114,10 @@ class FakeSession:
             return json.dumps({"md": 3, "pre": 1, "body": 900, "ta": 1})
         if "spin" in e:
             return False
+        if e.strip().startswith("!!document.querySelector("):   # 通用健康：输入框
+            return True
+        if "querySelectorAll(" in e and ".length" in e:         # 通用健康：回复数
+            return 1
         return ""
 
     def press_enter(self, selector="", expect=""):
@@ -144,6 +195,55 @@ def test_state_shape(env):
     assert {"product", "agents", "channels", "counts", "browser"} <= set(st)
     assert st["counts"]["agents"] == 1
     assert st["browser"]["probed"] is False
+
+
+def test_cockpit_aggregation(env):
+    """异常优先驾驶舱的派生字段：按 id 合并、bad 优先、stale 不漏、ps/gv 是合法页签。"""
+    assert "ps" in state.TABS                       # 解析页曾在 TABS 里漏掉
+    assert "gv" in state.TABS                       # 治理页签
+    st = state.build(probe=False)
+    assert "attention" in st and "counts_active" in st
+    assert "stale" in st["evidence_counts"]
+    # 夹具里 dev-1 未绑定 → 至少一条待处理，且同一 id 只出现一次
+    ids = [a["id"] for a in st["attention"]]
+    assert len(ids) == len(set(ids)), "待处理项按 id 去重，不能重复刷屏"
+    for a in st["attention"]:
+        assert {"id", "name", "why", "level"} <= set(a)
+        assert a["level"] in ("bad", "warn")
+        assert a["why"].strip()
+
+
+def test_cockpit_level_bad_wins_and_dedup(env):
+    """同一个执行体既未绑定又证据失败 → 合并成一行、级别取 bad、原因都保留。"""
+    registry.save_agent({"id": "dev-1", "name": "开发一号", "role_key": "dev",
+                         "status": "paused"})
+    evidence.add("dev-1", "send", False, note="最近一次真发失败")
+    att = {a["id"]: a for a in state.build(probe=False)["attention"]}
+    row = att.get("dev-1")
+    assert row is not None
+    assert row["level"] == "bad", "bad 优先级高于 warn"
+    assert "未绑定" in row["why"] and "paused" in row["why"], "多个原因都要保留"
+
+
+def test_cockpit_external_not_false_alarm(env):
+    """负向对照：external（马维斯/WorkBuddy）本就不走网页/API 通道，
+    不能报「未绑定通道」制造假警报——这是「异常优先」变「噪声优先」的回归。"""
+    registry.save_agent({"id": "wb-1", "name": "WorkBuddy 分身", "role_key": "gm",
+                         "kind": "external", "status": "active"})
+    att = {a["id"]: a for a in state.build(probe=False)["attention"]}
+    assert "wb-1" not in att, "external 未绑定不是异常，不该进待处理清单"
+
+
+def test_cockpit_external_still_reports_real_issues(env):
+    """正向对照：external 若有真实异常（paused / 证据失败）仍必须报——
+    排除的是「未绑定」这一条，不是把 external 整体豁免。"""
+    registry.save_agent({"id": "mvs-1", "name": "马维斯分身", "role_key": "gm",
+                         "kind": "external", "status": "paused"})
+    att = {a["id"]: a for a in state.build(probe=False)["attention"]}
+    row = att.get("mvs-1")
+    assert row is not None and row["level"] == "warn"
+    assert "未绑定" not in row["why"], "external 的异常原因里不该再出现未绑定通道"
+    assert "paused" in row["why"]
 
 
 def test_ui_embeds_token_and_state(env):
@@ -245,6 +345,369 @@ def test_health_reports_page(env):
     assert r["ok"] is True and r["page"]["ta"] == 1
 
 
+# ── 只读预检 / 批量可靠性（2026-11-16 增强）──────────────
+
+def test_preflight_is_read_only_and_ready(env):
+    web_channel.set_cdp(fake_cdp())
+    registry.bind("dev-1", chat_id="fakechat123456", mode="web-real")
+    try:
+        r = web_channel.preflight(["dev-1"])
+    finally:
+        web_channel.set_cdp(None)
+    assert r["ok"] is True and r["ready"] == 1 and r["ready_ids"] == ["dev-1"]
+    assert r["mode"] == "read-only" and r["items"][0]["verdict"] == "可用"
+    assert sum(s.pressed for s in FakeSession.instances) == 0, "预检不得发送任何消息"
+
+
+def test_preflight_blocks_guest_state(env):
+    FakeSession.login_btn = True               # 有登录键 → 游客态
+    web_channel.set_cdp(fake_cdp())
+    registry.bind("dev-1", chat_id="fakechat123456", mode="web-real")
+    try:
+        r = web_channel.preflight(["dev-1"])
+    finally:
+        web_channel.set_cdp(None)
+    assert r["ok"] is False and r["ready"] == 0
+    assert r["blocked"][0]["verdict"] == "游客态"
+
+
+# ── 管理面：V1 类型 / 状态 / 设定 / 分身 ──────────────────
+
+def test_role_catalog_matches_v1():
+    roles = {r["key"]: r for r in registry.role_catalog()}
+    assert {"board", "gm", "arch", "pm", "dev", "doc", "qa"} <= set(roles)
+    assert roles["board"]["title"] == "CC-USER" and roles["board"]["level"] == 0
+    assert roles["gm"]["level"] == 1 and roles["gm"]["brain"] == "思做省"
+    assert roles["dev"]["title"] == "CC-DEV-INST" and roles["dev"]["brain"] == "做"
+
+
+def test_agent_fields_roundtrip_and_partial_update(env):
+    registry.save_agent({
+        "id": "mavis-1", "name": "马维斯 1 号", "role_key": "dev",
+        "kind": "external", "vendor": "mavis", "instance_of": "mavis",
+        "functions": ["语音", "分身"], "status": "standby",
+        "capabilities": ["agent"], "note": "分身"})
+    a = registry.get_agent("mavis-1")
+    assert a["kind"] == "external" and a["vendor"] == "mavis"
+    assert a["instance_of"] == "mavis" and a["functions"] == ["语音", "分身"]
+    # 局部更新不能把未给的字段清空
+    registry.update_agent("mavis-1", status="active")
+    b = registry.get_agent("mavis-1")
+    assert b["status"] == "active" and b["kind"] == "external"
+    assert b["functions"] == ["语音", "分身"] and b["instance_of"] == "mavis"
+
+
+def test_settings_roundtrip_and_validation(env):
+    from agentdesk import settings
+    settings.save("dev-1", {
+        "special": ["先给结论", "不替用户拍板"],
+        "params": {"temperature": 0.3, "max_tokens": 800,
+                   "system_prompt_extra": "只改 data/work"},
+        "limits": {"concurrency": 2, "daily_quota": 10}})
+    s = settings.load("dev-1")
+    assert s["exists"] is True and s["special"] == ["先给结论", "不替用户拍板"]
+    assert s["params"]["max_tokens"] == 800 and s["limits"]["concurrency"] == 2
+    with pytest.raises(ValueError):
+        settings.save("dev-1", {"params": {"temperature": 9}})
+    with pytest.raises(ValueError):
+        settings.save("dev-1", {"params": {"unknown_key": 1}})
+
+
+def test_clone_copies_settings(env):
+    from agentdesk import settings
+    settings.save("dev-1", {"special": ["口径 A"], "params": {"temperature": 0.2}})
+    out = srv.apply_action("agent_clone",
+                           {"base": "dev-1", "id": "dev-2", "name": "开发二号"})
+    a = registry.get_agent("dev-2")
+    assert out["ok"] and a["instance_of"] == "dev-1" and a["status"] == "standby"
+    assert settings.load("dev-2")["special"] == ["口径 A"]
+
+
+def test_api_agent_add_without_key_is_honest(env, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_KEY", raising=False)
+    monkeypatch.delenv("AGENTDESK_API_KEY_FILE", raising=False)
+    out = srv.apply_action("api_agent_add", {
+        "id": "api-1", "name": "API 一号", "role_key": "dev",
+        "model": "deepseek-chat"})
+    assert out["ok"] is True and out["api"]["ok"] is False
+    a = registry.get_agent("api-1")
+    assert a["kind"] == "api" and a["vendor"] == "deepseek"
+
+
+def test_api_key_from_referenced_file(env, monkeypatch):
+    """key 的唯一真值在外部 .env：产品只存路径引用，不复制、不落盘。"""
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_KEY", raising=False)
+    monkeypatch.delenv("AGENTDESK_API_KEY_FILE", raising=False)
+    key_file = env / "external.env"
+    key_file.write_text("DEEPSEEK_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+    (env / "agentdesk.json").write_text(
+        json.dumps({"api": {"key_file": str(key_file)}}, ensure_ascii=False),
+        encoding="utf-8")
+    assert api_channel.api_key() == "sk-test-1234567890"
+    st = api_channel.status()
+    assert st["configured"] is True and st["source"] == "file"
+    assert "sk-test-1234567890" not in json.dumps(st, ensure_ascii=False)
+
+
+def test_generic_site_send_wait_and_health(env, monkeypatch):
+    """非 DeepSeek 站点走通用通道：按 parsers 选择器填字/发送/收件。"""
+    registry.save_agent({"id": "web-kimi", "name": "Kimi", "role_key": "dev",
+                         "site": "kimi", "kind": "web", "vendor": "kimi",
+                         "status": "active"})
+    registry.bind("web-kimi", chat_id="kimi", mode="web-real", site="kimi")
+    from agentdesk import generic_web
+    monkeypatch.setattr(generic_web.cdp, "port_open", lambda *a, **k: True)
+    monkeypatch.setattr(generic_web.cdp, "Session", FakeSession)
+    monkeypatch.setattr(generic_web.cdp, "new_tab",
+                        lambda *a, **k: {"webSocketDebuggerUrl": "ws://x", "id": "t"})
+    calls = {"n": 0}
+
+    def fake_last(sess, site):
+        calls["n"] += 1
+        return "" if calls["n"] == 1 else FakeSession.reply
+
+    monkeypatch.setattr(generic_web, "last_reply", fake_last)
+    r = web_channel.send_wait("web-kimi", "你好", wait=5)
+    assert r["ok"] is True and r["reply"] == FakeSession.reply
+    h = web_channel.probe_agent("web-kimi")
+    assert h["ok"] is True and h["input"] is True and h["site"] == "kimi"
+
+
+def test_unknown_site_is_refused(env):
+    registry.save_agent({"id": "web-x", "name": "X", "role_key": "dev",
+                         "site": "nosuch", "kind": "web", "status": "standby"})
+    with pytest.raises(ValueError):
+        web_channel.activate("web-x")
+
+
+def test_generic_send_rejects_false_success(env):
+    """点了发送键但输入框没清空 → 必须报 stuck，不能算发出。"""
+    from agentdesk import generic_web
+
+    class Stuck(FakeSession):
+        def eval(self, expr, timeout=0):
+            e = str(expr)
+            if "const ins" in e and "const snd" in e:
+                return "sent"
+            if "const ins" in e and "el.value != null" in e:
+                return "原文还在"
+            return ""
+
+        def call(self, *a, **k):
+            raise RuntimeError("无按键通道")
+
+    r = generic_web.send(Stuck(), "kimi", "测试", settle=0.01)
+    assert r["ok"] is False and "原文还在" in r["left"]
+
+
+def test_clean_input_text_drops_placeholder_only(env):
+    """只剩 placeholder 不算「用户没发出去的内容」（Slate 会把占位渲染成子节点）。"""
+    from agentdesk import generic_web
+
+    assert generic_web._clean_input_text("\ufeff\n\n向千问提问", "向千问提问") == ""
+    assert generic_web._clean_input_text("你好", "向千问提问") == "你好"
+    assert generic_web._clean_input_text("", "向千问提问") == ""
+    assert generic_web._clean_input_text("  \ufeff ", "") == ""
+
+
+def test_send_ok_when_only_placeholder_left(env):
+    """发送后输入框只剩 placeholder → 必须判成功，不能误报 stuck（通义场景）。"""
+    from agentdesk import generic_web
+
+    class Slate(FakeSession):
+        sent = False
+
+        def eval(self, expr, timeout=0):
+            e = str(expr)
+            if "const snd" in e and "b.click()" in e:          # 点发送键
+                self.sent = True
+                return "clicked"
+            if "const ins" in e and "el.value != null" in e:    # 读输入框
+                if not self.sent:
+                    return json.dumps({"t": "测试", "p": "向千问提问"},
+                                      ensure_ascii=False)
+                return json.dumps({"t": "\ufeff\n\n向千问提问",
+                                   "p": "向千问提问"}, ensure_ascii=False)
+            if "getBoundingClientRect" in e:                    # 坐标探测
+                return ""
+            return ""
+
+    r = generic_web.send(Slate(), "kimi", "测试", settle=0.01)
+    assert r["ok"] is True and r["via"] == "button"
+
+
+def test_send_stuck_when_placeholder_not_stripped(env):
+    """负向对照：同样的文本，若声明「没有 placeholder」，就必须判 stuck。
+
+    证明上一条通过是靠剔除占位，而不是判据恒过。
+    """
+    from agentdesk import generic_web
+
+    class NoPh(FakeSession):
+        sent = False
+
+        def eval(self, expr, timeout=0):
+            e = str(expr)
+            if "const snd" in e and "b.click()" in e:
+                self.sent = True
+                return "clicked"
+            if "const ins" in e and "el.value != null" in e:
+                if not self.sent:
+                    return json.dumps({"t": "测试", "p": ""}, ensure_ascii=False)
+                return json.dumps({"t": "向千问提问", "p": ""}, ensure_ascii=False)
+            if "getBoundingClientRect" in e:
+                return ""
+            return ""
+
+    r = generic_web.send(NoPh(), "kimi", "测试", settle=0.01)
+    assert r["ok"] is False and "向千问提问" in r["left"]
+
+
+def test_archive_records_actual_site(env):
+    registry.save_agent({"id": "web-kimi", "name": "Kimi", "role_key": "dev",
+                         "site": "kimi", "kind": "web", "status": "active"})
+    registry.bind("web-kimi", chat_id="kimi", mode="web-real", site="kimi")
+    rel = web_channel.archive("web-kimi", "问", "答", "kimi", 1.0, True)
+    text = (paths.data() / rel).read_text(encoding="utf-8")
+    assert "site: kimi" in text and "site: deepseek" not in text
+
+
+def test_enroll_plan_has_pro5_as_hybrid(env):
+    web_channel.set_cdp(fake_cdp())
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import enroll_agents
+        p = enroll_agents.plan()
+    finally:
+        web_channel.set_cdp(None)
+    ids = {x["id"] for x in p["items"]}
+    assert {"pro5", "workbuddy", "workbuddy-1", "mavis", "mavis-1"} <= ids
+    pro5 = next(x for x in p["items"] if x["id"] == "pro5")
+    assert pro5["kind"] == "hybrid" and pro5["vendor"] == "pro5"
+
+
+# ── 站点解析方式（选择器）──────────────────────────────────
+
+def test_parser_defaults_and_site_override(env):
+    p = parsers.load("kimi")
+    assert p["source"] == "default" and len(p["selectors"]) == 9
+    assert p["selectors"]["input"][0] == "textarea"
+    y = parsers.load("yuanbao")
+    assert y["selectors"]["reply"][0] == "[class*='agent-layout__content']"
+
+
+def test_parser_override_roundtrip_and_reject(env):
+    out = parsers.save("kimi", {"selectors": {"reply": ["div.answer"]},
+                                "note": "实测改版"})
+    assert out["source"] == "custom" and out["selectors"]["reply"] == ["div.answer"]
+    assert out["selectors"]["input"][0] == "textarea"      # 默认项仍保留
+    assert out["note"] == "实测改版"
+    with pytest.raises(ValueError):
+        parsers.save("kimi", {"selectors": {"nope": ["x"]}})
+    with pytest.raises(ValueError):
+        parsers.save("kimi", {"selectors": {"reply": [""]}})
+    with pytest.raises(ValueError):
+        parsers.save("kimi", {"selectors": {"reply": ["javascript:alert(1)"]}})
+
+
+def test_parser_probe_is_read_only(env, monkeypatch):
+    monkeypatch.setattr(parsers.cdp, "Session", FakeSession)
+    r = parsers.probe("kimi")
+    assert r["ok"] is True and r["mode"] == "read-only"
+    assert "input" in r["matched_keys"] and "reply" in r["empty_keys"]
+
+
+
+
+def test_send_many_skips_unready_and_persists(env, monkeypatch):
+    registry.bind("dev-1", chat_id="fastchat123", mode="web-real")
+    registry.save_agent({"id": "qa-2", "name": "测试二号", "role_key": "qa"})
+    registry.bind("qa-2", chat_id="guestchat123", mode="web-real")
+    monkeypatch.setattr(web_channel, "probe_agent", lambda aid: {
+        "ok": aid == "dev-1", "id": aid,
+        "verdict": "可用" if aid == "dev-1" else "游客态",
+        "why": "" if aid == "dev-1" else "有登录键"})
+    monkeypatch.setattr(web_channel, "send_wait", lambda aid, text, wait=0: {
+        "chars": 2, "stable": True, "waited": 0.1,
+        "archived": "sessions/fake.md", "reply": "ok"})
+
+    out = web_channel.send_many(["dev-1", "qa-2"], "同一问题")
+    assert out["requested"] == 2 and out["total"] == 1
+    assert out["skipped"][0]["id"] == "qa-2"
+
+    st = {}
+    for _ in range(100):
+        st = web_channel.send_many_status()
+        if not st["running"]:
+            break
+        time.sleep(0.02)
+    assert st["done"] == 1 and st["items"][0]["ok"] is True
+
+    latest = paths.many_dir() / "latest.json"
+    assert latest.is_file(), "批次状态必须落盘"
+    # 模拟服务重启：清掉内存后仍能从盘里看到上一批
+    with web_channel._MANY_LOCK:
+        web_channel._MANY.update({"running": False, "started_at": "", "done": 0,
+                                  "items": [], "batch_id": ""})
+    st2 = web_channel.send_many_status()
+    assert st2["source"] == "disk" and st2["done"] == 1
+
+
+def test_send_many_retries_transient_once(env, monkeypatch):
+    registry.bind("dev-1", chat_id="fastchat123", mode="web-real")
+    monkeypatch.setattr(web_channel, "probe_agent",
+                        lambda aid: {"ok": True, "id": aid, "verdict": "可用", "why": ""})
+    monkeypatch.setattr(web_channel, "MANY_RETRY_DELAY", 0)
+    calls = {"n": 0}
+
+    def flaky(aid, text, wait=0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("模拟断线")
+        return {"chars": 2, "stable": True, "waited": 0.1,
+                "archived": "sessions/fake.md", "reply": "ok"}
+
+    monkeypatch.setattr(web_channel, "send_wait", flaky)
+    web_channel.send_many(["dev-1"], "重试问题", retries=1)
+
+    st = {}
+    for _ in range(100):
+        st = web_channel.send_many_status()
+        if not st["running"]:
+            break
+        time.sleep(0.02)
+    item = st["items"][0]
+    assert item["ok"] is True and item["attempts"] == 2 and calls["n"] == 2
+
+
+def test_send_many_does_not_retry_business_error(env, monkeypatch):
+    """负对照：找不到输入框（ValueError）不是瞬时错误，重试也不会好。"""
+    registry.bind("dev-1", chat_id="fastchat123", mode="web-real")
+    monkeypatch.setattr(web_channel, "probe_agent",
+                        lambda aid: {"ok": True, "id": aid, "verdict": "可用", "why": ""})
+    calls = {"n": 0}
+
+    def bad(aid, text, wait=0):
+        calls["n"] += 1
+        raise ValueError("页面上找不到输入框")
+
+    monkeypatch.setattr(web_channel, "send_wait", bad)
+    web_channel.send_many(["dev-1"], "问题", retries=2)
+
+    st = {}
+    for _ in range(100):
+        st = web_channel.send_many_status()
+        if not st["running"]:
+            break
+        time.sleep(0.02)
+    item = st["items"][0]
+    assert item["ok"] is False and item["attempts"] == 1 and calls["n"] == 1
+    assert item["transient"] is False
+
+
+
 def test_artifact_dry_then_write(env):
     registry.bind("dev-1", chat_id="fakechat123456", mode="web-real",
                   last_reply="产物正文")
@@ -331,6 +794,30 @@ def test_http_state_and_page(live):
     assert code == 200 and json.loads(body)["counts"]["agents"] == 1
     code, html = _get(live + "/?tab=ch")
     assert code == 200 and "元工具-AgentDesk" in html
+
+
+def test_health_source_sha_is_startup_snapshot(live):
+    """负向对照：改磁盘源码后 health 不能跟着变，否则门禁是恒过的假绿灯。
+
+    2026-11-17 实测：health 实时调 paths.source_sha() 时，旧进程会在改完代码的
+    瞬间「自证清白」，同一端口跑旧代码却永远指纹一致。这里改一个临时 .py 后
+    断言磁盘指纹已变、health 仍是启动值。
+    """
+    code, body = _get(live + "/api/health")
+    assert code == 200
+    boot_sha = json.loads(body)["source_sha"]
+    assert boot_sha == paths.source_sha()
+
+    import os as _os
+    probe = ROOT / "src" / "agentdesk" / "_zz_health_probe.py"
+    probe.write_text("# temporary probe for health sha test\n", encoding="utf-8")
+    try:
+        assert paths.source_sha() != boot_sha, "探针文件必须让磁盘指纹变化（前提校验）"
+        code, body = _get(live + "/api/health")
+        assert code == 200 and json.loads(body)["source_sha"] == boot_sha, \
+            "health 必须返回启动快照，不能实时重算——否则假启动检测失效"
+    finally:
+        _os.remove(probe)
 
 
 def test_post_without_token_is_403(live):
@@ -501,26 +988,47 @@ def test_every_action_reachable_offline(env, monkeypatch):
     保证全表跑完不联网、不启动浏览器、不阻塞。
     """
     web_channel.set_cdp(fake_cdp())
+    monkeypatch.setattr(parsers.cdp, "Session", FakeSession)
     monkeypatch.setattr(web_channel, "wait_reply",
                         lambda *a, **k: {"reply": "桩回复", "stable": True, "waited": 0})
     monkeypatch.setattr(web_channel, "send_many",
                         lambda *a, **k: {"ok": True, "dry": True, "results": []})
     monkeypatch.setattr(api_channel, "api_key", lambda: "sk-testkey1234567890")
     monkeypatch.setattr(api_channel, "call", lambda *a, **k: ("桩回复", {}))
+    monkeypatch.setattr(api_channel, "activate",
+                        lambda *a, **k: {"ok": True, "mode": "api-real"})
     monkeypatch.setattr(api_channel.agentloop, "run",
                         lambda *a, **k: {"ok": True, "final": "", "steps": []})
 
     steps = [
         ("agent_save", {"id": "qa-9", "name": "全表", "role_key": "qa"}),
+        ("agent_update", {"id": "qa-9", "status": "standby"}),
+        ("agent_clone", {"base": "qa-9", "id": "qa-10"}),
+        ("agent_settings", {"id": "dev-1"}),
+        ("agent_settings_save", {"id": "dev-1", "special": ["一条"]}),
+        ("api_agent_add", {"id": "api-9", "model": "deepseek-chat"}),
+        ("catalog", {}),
+        ("evidence_list", {"id": "dev-1"}),
+        ("evidence_add", {"id": "dev-1", "kind": "manual", "ok": True,
+                          "locator": "手动", "quote": "人工确认", "note": "全表用例"}),
+        ("patterns_list", {}),
+        ("parser_get", {"site": "kimi"}),
+        ("parser_save", {"site": "kimi", "selectors": {"reply": ["div.x"]}}),
+        ("parser_probe", {"site": "kimi"}),
+        ("parsers_list", {}),
+        ("web_chats", {}),
         ("many_status", {}),
+        ("many_history", {}),
         ("api_status", {}),
         ("loop_runs", {"id": "dev-1"}),
         ("web_bind", {"id": "dev-1", "chat_id": "abcdef123456"}),
         ("web_pull", {"id": "dev-1"}),
         ("web_health", {"id": "dev-1"}),
+        ("web_preflight", {"ids": ["dev-1"]}),
         ("web_send", {"id": "dev-1", "text": "ping"}),
         ("web_send_wait", {"id": "dev-1", "text": "ping", "wait": 0}),
         ("artifact_write", {"id": "dev-1", "title": "t", "text": "x", "dry": True}),
+        ("file_read", {"path": "artifacts/全表.md"}),
         ("web_rebuild", {"id": "dev-1"}),
         ("many_send", {"ids": [], "text": "x", "dry": True, "wait": 0}),
         ("api_activate", {"id": "dev-1"}),
@@ -544,3 +1052,346 @@ def test_every_action_reachable_offline(env, monkeypatch):
             assert isinstance(out, dict), "%s 未返回 dict" % name
     finally:
         web_channel.set_cdp(None)
+
+
+# ── 证据链（借鉴范例库三态口径）──────────────────────────
+
+def test_evidence_three_states(env):
+    """none → seed（单点）→ verified（真发带原文）→ rejected（最近失败）。"""
+    registry.save_agent({"id": "ev-1", "name": "证据一号", "role_key": "dev"})
+    assert evidence.summary("ev-1")["state"] == "none"
+    evidence.add("ev-1", "preflight", True, locator="https://x", quote="输入框在")
+    assert evidence.summary("ev-1")["state"] == "seed"
+    evidence.add("ev-1", "send", True, locator="sessions/a.md", quote="收到")
+    s = evidence.summary("ev-1")
+    assert s["state"] == "verified" and s["verified_ever"] is True
+    evidence.add("ev-1", "send", False, note="配额受限")
+    s = evidence.summary("ev-1")
+    assert s["state"] == "rejected" and s["verified_ever"] is True
+
+
+def test_evidence_send_without_quote_is_not_verified(env):
+    """负向对照：真发成功但没有回复原文，只能算单点证据，不能算 verified（否则就是注水）。"""
+    registry.save_agent({"id": "ev-2", "name": "证据二号", "role_key": "dev"})
+    evidence.add("ev-2", "send", True, locator="sessions/b.md", quote="")
+    s = evidence.summary("ev-2")
+    assert s["state"] == "seed" and s["verified_ever"] is False
+
+
+def test_evidence_dedup_and_bad_line(env):
+    registry.save_agent({"id": "ev-3", "name": "证据三号", "role_key": "dev"})
+    evidence.add("ev-3", "preflight", True, locator="u", quote="ok")
+    n = len(evidence.list_for("ev-3"))
+    evidence.add("ev-3", "preflight", True, locator="u", quote="ok")
+    assert len(evidence.list_for("ev-3")) == n          # 同一观测不重复落盘
+    p = paths.evidence_dir() / "ev-3.jsonl"
+    with p.open("a", encoding="utf-8") as f:
+        f.write("{坏行}\n")
+    assert len(evidence.list_for("ev-3")) == n          # 坏行跳过不抛栈
+
+
+def test_evidence_rejects_unknown_agent(env):
+    with pytest.raises(ValueError):
+        evidence.add("nosuch", "preflight", True)
+
+
+def test_evidence_state_in_projection(env):
+    registry.save_agent({"id": "ev-4", "name": "证据四号", "role_key": "dev"})
+    evidence.add("ev-4", "send", True, locator="sessions/c.md", quote="收到")
+    st = state.build(probe=False)
+    a = next(x for x in st["agents"] if x["id"] == "ev-4")
+    assert a["evidence"]["state"] == "verified"
+    assert st["evidence_counts"]["verified"] >= 1
+
+
+# ── 失败模式库（借鉴范例库模式卡）────────────────────────
+
+def test_patterns_have_required_fields(env):
+    pats = patterns.all_patterns()
+    assert len(pats) >= 12
+    for p in pats:
+        assert p.get("code") and p.get("name") and p.get("check") and p.get("fix")
+        assert isinstance(p.get("sites"), list)
+
+
+def test_dom_check_flags_guest_and_multi_input(env):
+    """一个坏页面要能同时报出：会员墙 / 登录层 / 遮挡 / 占位 / 多输入框 / 非按钮发送键。"""
+    class Guest:
+        def eval(self, *a, **k):
+            return json.dumps({
+                "href": "https://x/membership/pricing", "login_layer": True,
+                "input_box": {"x": 1, "y": 2, "w": 0, "h": 0},
+                "covered": ["DIV.g2-view-header"], "placeholder_child": True,
+                "textareas": [{"w": 0, "h": 0, "vis": "hidden"},
+                              {"w": 700, "h": 30, "vis": "visible"}],
+                "send_tags": [{"sel": "button", "tag": "DIV", "role": "",
+                               "w": 32, "h": 32}]})
+
+    codes = {x["code"] for x in patterns.dom_check(Guest(), "deepseek")}
+    assert {"PAT-08", "PAT-04", "PAT-03", "PAT-10", "PAT-06"} <= codes
+
+
+def test_dom_check_unfinished_is_warn_not_ok(env):
+    """读不到页面必须报 warn：没查出来不等于没问题。"""
+    class Dead:
+        def eval(self, *a, **k):
+            raise RuntimeError("页面不可达")
+
+    r = patterns.dom_check(Dead(), "deepseek")
+    assert len(r) == 1 and r[0]["code"] == "PAT-00" and r[0]["level"] == "warn"
+
+
+# ── 项目治理只读投影 ─────────────────────────────────────
+
+def _make_gov_db(path, finished=False, pending=False):
+    import sqlite3
+    con = sqlite3.connect(str(path))
+    con.executescript(
+        "create table stages(stage_id text,seq int,name text,gate int,rule text,status text);"
+        "create table reviews(code text,kind text,stage_id text,verdict text,reviewer text,"
+        "deliverer text,signer text,signed_at text,pack_ref text,updated_at text);"
+        "create table events(ts text,actor text,kind text,entity_type text,entity_id text);"
+        "insert into stages values('S00',0,'立项',0,'x','done'),"
+        "('S01',1,'需求',1,'x','%s');" % ('done' if finished else 'active'))
+    signer = 'NULL' if pending else "'owner'"
+    sat = 'NULL' if pending else "'t2'"
+    con.execute("insert into reviews values('R1','requirement','S01','approve','expert','me',%s,%s,'p','t')"
+                % (signer, sat))
+    con.execute("insert into reviews values('R2','requirement','S00','approve','expert','me','owner','t2','p','t2')")
+    con.execute("insert into events values('t','workbuddy','eng_advance','stage','S00')")
+    con.commit()
+    con.close()
+
+
+def test_governance_no_config_degrades(env):
+    """没配治理库 → available=False + 字段齐全，不抛栈、不伪造。"""
+    from agentdesk import governance
+    (paths.root() / "agentdesk.json").write_text("{}", encoding="utf-8")
+    g = governance.summary()
+    assert g["available"] is False
+    assert "未配置" in g["note"]
+    assert {"stages", "reviews", "events", "my_action", "db"} <= set(g)
+
+
+def test_governance_reads_stages_reviews_sign(env):
+    """只读派生：当前阶段/闸门/待签（已签不算）/相关票判断。"""
+    from agentdesk import governance
+    db = paths.root() / "gov.db"
+    _make_gov_db(db, pending=True)                     # R1 approve 未签
+    (paths.root() / "agentdesk.json").write_text(
+        json.dumps({"governance": {"db": str(db), "label": "测试治理"}}), encoding="utf-8")
+    g = governance.summary()
+    assert g["available"] and g["label"] == "测试治理"
+    assert g["current"] == "S01" and g["gate_open"] == 1
+    assert g["pending_sign"] == 1                      # R1 approve 未签
+    assert "署名签收" in g["my_action"]
+    rel = {r["code"]: r["relevant"] for r in g["reviews"]}
+    assert rel["R1"] is True and rel["R2"] is False     # 当前阶段 vs 历史票
+
+
+def test_governance_finished_and_no_pending_sign(env):
+    """结项口径：全 done 且无 active → finished；已签的票不算待签。"""
+    from agentdesk import governance
+    db = paths.root() / "gov.db"
+    _make_gov_db(db, finished=True, pending=False)
+    (paths.root() / "agentdesk.json").write_text(
+        json.dumps({"governance": {"db": str(db)}}), encoding="utf-8")
+    g = governance.summary()
+    assert g["finished"] is True and g["pending_sign"] == 0
+    assert "已结项" in g["my_action"]
+
+
+def test_governance_never_writes_db(env):
+    """负向对照：只读接入不得改动治理库（mtime 与内容哈希都不变）。"""
+    from agentdesk import governance
+    import hashlib
+    db = paths.root() / "gov.db"
+    _make_gov_db(db)
+    (paths.root() / "agentdesk.json").write_text(
+        json.dumps({"governance": {"db": str(db)}}), encoding="utf-8")
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    governance.summary()
+    governance.summary()
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before, "治理库被写脏了"
+
+
+def test_governance_in_projection(env):
+    """治理投影进 state.build 页面契约；治理库不可用也不能让页面崩。"""
+    (paths.root() / "agentdesk.json").write_text("{}", encoding="utf-8")
+    st = state.build(probe=False)
+    assert "governance" in st
+    assert st["governance"]["available"] is False
+
+
+def test_governance_view_has_no_write_button():
+    """治理是只读视图：页面里不得出现签收/建票/投票这类写动作的绑定。"""
+    import re
+    js = open(ROOT / "src" / "agentdesk" / "ui.py", encoding="utf-8").read()
+    gv = re.search(r"function renderGovernance\(st\)\{.*?\n\}", js, re.S)
+    assert gv, "缺 renderGovernance 定义"
+    for bad in ("review_sign", "review_vote", "review_create", "eng_advance"):
+        assert bad not in gv.group(0), "治理视图出现了写动作：" + bad
+
+
+# ── 只读预览：目录白名单（file_read）────────────────────
+
+def test_file_read_within_whitelist(env):
+    """只读预览可读 data/artifacts 下的文件；带 data/ 前缀也认。"""
+    art = paths.artifacts_dir()
+    art.mkdir(parents=True, exist_ok=True)
+    (art / "a.md").write_text("hello 产物", encoding="utf-8")
+    r = srv.apply_action("file_read", {"path": "artifacts/a.md"})
+    assert r["ok"] and r["text"] == "hello 产物" and r["name"] == "a.md"
+    r2 = srv.apply_action("file_read", {"path": "data/artifacts/a.md"})
+    assert r2["text"] == "hello 产物"
+
+
+def test_file_read_rejects_escape(env):
+    """负向对照：../ 逃逸、目录外、不存在、绝对路径越界，全部必须拒绝。"""
+    root = paths.root()
+    (root / "secret.txt").write_text("不该被读到", encoding="utf-8")
+    paths.artifacts_dir().mkdir(parents=True, exist_ok=True)
+    for bad in ("../secret.txt", "data/../secret.txt", "agents/x.md",
+                "artifacts/not-exist.md", str(root / "secret.txt")):
+        with pytest.raises(ValueError):
+            srv.apply_action("file_read", {"path": bad})
+
+
+def test_file_read_requires_path(env):
+    with pytest.raises(ValueError):
+        srv.apply_action("file_read", {})
+
+
+# ── WebBuddy 网页版登记（2026-11-17）────────────────────
+
+def test_webbuddy_registered_as_web_site(env):
+    """WebBuddy 在 catalog 里是 web 站点（workbuddy.cn/app），未真发前不标 verified。"""
+    site = catalog.get("webbuddy")
+    assert site and site["url"] == "https://www.workbuddy.cn/app"
+    assert site["verified"] is False, "未真发前不能标 verified"
+
+
+def test_webbuddy_web_vs_external_bound_logic(env):
+    """web 站点绑定后可绑定；external 未绑定不进驾驶舱——两者口径不混。
+    这是 §25 假警报修复的正向延伸：external 豁免『未绑定』，web 站点不豁免。"""
+    registry.save_agent({"id": "webbuddy", "name": "WebBuddy", "role_key": "gm",
+                         "kind": "web", "site": "webbuddy", "status": "active"})
+    registry.save_agent({"id": "wb-ext", "name": "WorkBuddy 分身", "role_key": "gm",
+                         "kind": "external", "site": "external", "status": "active"})
+    # webbuddy 绑定 → 不报未绑定
+    registry.bind("webbuddy", site="webbuddy", mode="web-real", chat_id="webbuddy")
+    att = {a["id"]: a for a in state.build(probe=False)["attention"]}
+    assert "webbuddy" not in att, "已绑定的 web 站点不该进待处理"
+    assert "wb-ext" not in att, "external 未绑定不该报假警报"
+
+
+def test_activate_reopens_closed_tab(env, monkeypatch):
+    """已绑定但标签页被关：激活应自动补开并返回 restarted（不再空转 already）。
+
+    负向对照：若退回旧逻辑（只看 chat_id 直接返回 already），本用例必 FAIL——
+    断言 mode=restarted 就是「点激活没启动」这个缺陷的回归守卫。
+    """
+    from agentdesk import generic_web
+    registry.save_agent({"id": "webbuddy", "name": "WebBuddy", "role_key": "gm",
+                         "kind": "web", "site": "webbuddy", "status": "active"})
+    registry.bind("webbuddy", site="webbuddy", mode="web-real", chat_id="webbuddy")
+
+    class Sess:
+        def close(self): pass
+
+    calls = []
+
+    def fake_open(site, port=0, open_if_missing=True, timeout=20.0):
+        calls.append(open_if_missing)
+        if not open_if_missing:
+            raise ValueError("页面未打开")   # 只读探测：标签页确实关了
+        return Sess()                        # 补开：拿到会话
+
+    monkeypatch.setattr(generic_web, "open_site", fake_open)
+    monkeypatch.setattr(generic_web, "health",
+                        lambda sess, site: {"input": True, "reply": 0, "busy": False})
+
+    r = web_channel.activate("webbuddy")
+    assert r["ok"] is True and r["mode"] == "restarted", r
+    assert calls == [False, True], "应先只读探测、再补开标签页"
+    assert registry.get_channel("webbuddy")["chat_id"] == "webbuddy", "补开不该改绑定"
+
+
+def test_activate_alive_page_returns_already(env, monkeypatch):
+    """已绑定且页面还在：返回 already，不重复补开标签页。"""
+    from agentdesk import generic_web
+    registry.save_agent({"id": "webbuddy", "name": "WebBuddy", "role_key": "gm",
+                         "kind": "web", "site": "webbuddy", "status": "active"})
+    registry.bind("webbuddy", site="webbuddy", mode="web-real", chat_id="webbuddy")
+
+    class Sess:
+        def close(self): pass
+
+    calls = []
+
+    def fake_open(site, port=0, open_if_missing=True, timeout=20.0):
+        calls.append(open_if_missing)
+        return Sess()   # 探测即成功 → 页面本来就在
+
+    monkeypatch.setattr(generic_web, "open_site", fake_open)
+    monkeypatch.setattr(generic_web, "health",
+                        lambda sess, site: {"input": True, "reply": 0, "busy": False})
+
+    r = web_channel.activate("webbuddy")
+    assert r["ok"] is True and r["mode"] == "already", r
+    assert calls == [False], "页面在就不该补开标签页"
+
+
+def test_activate_login_lost_is_not_ready(env, monkeypatch):
+    """补开页面成功但没输入框（登录失效）：如实报 not-ready，不谎称就绪。"""
+    from agentdesk import generic_web
+    registry.save_agent({"id": "webbuddy", "name": "WebBuddy", "role_key": "gm",
+                         "kind": "web", "site": "webbuddy", "status": "active"})
+    registry.bind("webbuddy", site="webbuddy", mode="web-real", chat_id="webbuddy")
+
+    class Sess:
+        def close(self): pass
+
+    def fake_open(site, port=0, open_if_missing=True, timeout=20.0):
+        if not open_if_missing:
+            raise ValueError("页面未打开")
+        return Sess()
+
+    monkeypatch.setattr(generic_web, "open_site", fake_open)
+    monkeypatch.setattr(generic_web, "health",
+                        lambda sess, site: {"input": False, "reply": 0, "busy": False})
+
+    r = web_channel.activate("webbuddy")
+    assert r["ok"] is False and r["mode"] == "not-ready", r
+    assert "登录" in r["why"], r
+
+
+def test_activate_waits_for_react_input_after_reopen(env, monkeypatch):
+    """补开页面后 React 未立刻渲染输入框：应轮询等待，不能首次未命中就误报 not-ready。"""
+    from agentdesk import generic_web
+    registry.save_agent({"id": "webbuddy", "name": "WebBuddy", "role_key": "gm",
+                         "kind": "web", "site": "webbuddy", "status": "active"})
+    registry.bind("webbuddy", site="webbuddy", mode="web-real", chat_id="webbuddy")
+
+    class Sess:
+        def close(self): pass
+
+    def fake_open(site, port=0, open_if_missing=True, timeout=20.0):
+        if not open_if_missing:
+            raise ValueError("页面未打开")
+        return Sess()
+
+    hits = {"n": 0}
+
+    def fake_health(sess, site):
+        hits["n"] += 1
+        # 首次 React 还没渲染；第二次起输入框到位
+        return {"input": hits["n"] >= 2, "reply": 0, "busy": False}
+
+    monkeypatch.setattr(generic_web, "open_site", fake_open)
+    monkeypatch.setattr(generic_web, "health", fake_health)
+    monkeypatch.setattr(web_channel.time, "sleep", lambda s: None)  # 不真等
+
+    r = web_channel.activate("webbuddy")
+    assert r["ok"] is True and r["mode"] == "restarted", r
+    assert hits["n"] >= 2, "应轮询到输入框出现，而不是第一次就放弃"

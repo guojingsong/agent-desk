@@ -10,7 +10,8 @@
     比只有一条通道时「等它好」要可靠。切边必须可逆（`prev_web` 备份），否则等于单向烧桥。
 
 三条边界：
-    1. 密钥只从 `DEEPSEEK_API_KEY` 或工程根 `.env` 读；页面只给掩码。
+    1. 密钥只从 `DEEPSEEK_API_KEY`、工程根 `.env` 或显式引用的外部 `.env` 读
+       （`agentdesk.json [api].key_file`，只存路径）；页面只给掩码。
     2. API 通道写历史到 `data/sessions/<agent>-api.json`，不写 V1.0 的 collab。
     3. agent loop 的写盘只能落在 `data/work/<agent>/` 内（由 agentloop 的围栏强制）。
 """
@@ -34,12 +35,56 @@ HIST_KEEP = 20
 
 # ── 密钥 ─────────────────────────────────────────────────
 
-def api_key() -> str:
-    """复用 agentloop 的读取口径（env 优先，其次工程根 .env）；不缓存、不落盘。"""
+def _key_file_ref() -> str:
+    """API key 文件引用：环境变量优先，其次产品配置 `agentdesk.json`。
+
+    只存路径，不存密钥；密钥的唯一真值仍在外部 .env。
+    """
+    ref = os.environ.get("AGENTDESK_API_KEY_FILE", "").strip()
+    if ref:
+        return ref
     try:
-        return str(agentloop._api_key() or "")
-    except Exception:  # noqa: BLE001
+        raw = json.loads(paths.config_file().read_text(encoding="utf-8"))
+        return str((raw.get("api") or {}).get("key_file") or "").strip()
+    except (OSError, ValueError):
         return ""
+
+
+def _key_from_file(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        for line in open(path, encoding="utf-8-sig", errors="replace"):
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() in ("DEEPSEEK_API_KEY", "DEEPSEEK_KEY"):
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def api_key() -> str:
+    """复用 agentloop 的读取口径（env 优先，其次工程根 .env）；
+    都没有时读显式引用的外部 .env（不复制、不进页面）。"""
+    try:
+        k = str(agentloop._api_key() or "")
+        if k:
+            return k
+    except Exception:  # noqa: BLE001
+        pass
+    return _key_from_file(_key_file_ref())
+
+
+def key_source() -> str:
+    try:
+        if str(agentloop._api_key() or ""):
+            return "env"
+    except Exception:  # noqa: BLE001
+        pass
+    return "file" if _key_from_file(_key_file_ref()) else ""
 
 
 def mask(key: str) -> str:
@@ -51,8 +96,10 @@ def mask(key: str) -> str:
 def status() -> dict:
     k = api_key()
     return {"ok": True, "configured": bool(k), "key_mask": mask(k), "key_len": len(k),
-            "model": DEFAULT_MODEL, "base_url": "https://api.deepseek.com",
-            "note": "key 只从环境变量 DEEPSEEK_API_KEY 或工程根 .env 读；本页不显示明文"}
+            "source": key_source(), "model": DEFAULT_MODEL,
+            "base_url": "https://api.deepseek.com",
+            "note": "key 只从环境变量、工程根 .env 或显式引用的外部 .env 读；"
+                    "不复制、不落盘、本页不显示明文"}
 
 
 # ── 调用 ─────────────────────────────────────────────────

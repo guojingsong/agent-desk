@@ -29,17 +29,30 @@ from . import paths
 SCHEMA_CHANNELS = "agentdesk-channels/1"
 SCHEMA_AGENT = "agentdesk-agent/1"
 
-#: 角色目录（内置，不读 V1.0）。key 沿用五教官口径，便于与元工具对话。
+#: 角色目录（对齐 V1 角色矩阵 `vendor/matrix.py` 的 key/title/层级/三脑）。
+#: title 即 V1 的 `CC-*-INST` 分身码；brain 取值：思 / 做 / 省 / 思做省。
 ROLE_CATALOG = [
-    {"key": "gm", "name": "总经理", "title": "GM", "duty": "定目标、拆活、裁决冲突"},
-    {"key": "arch", "name": "架构教官", "title": "ARCH", "duty": "定架构与边界，守住分层"},
-    {"key": "pm", "name": "需求教官", "title": "PM", "duty": "把话变成可验收的需求"},
-    {"key": "dev", "name": "开发教官", "title": "DEV", "duty": "按卡实现，交付可跑代码"},
-    {"key": "doc", "name": "文档教官", "title": "DOC", "duty": "写清事实与用法，不写宣传"},
-    {"key": "qa", "name": "测试教官", "title": "QA", "duty": "用可跑证据判定，不写主观结论"},
+    {"key": "board", "name": "董事会", "title": "CC-USER", "duty": "顶层决策：定方向、批预算、验收交付",
+     "parent": None, "level": 0, "brain": "思做省"},
+    {"key": "gm", "name": "总经理", "title": "CC-GM", "duty": "统筹交付、拆解任务、对董事会负责",
+     "parent": "board", "level": 1, "brain": "思做省"},
+    {"key": "arch", "name": "架构教官", "title": "CC-ARCH-INST", "duty": "架构与技术规范（SA / SD / RE）",
+     "parent": "gm", "level": 2, "brain": "做"},
+    {"key": "pm", "name": "PM教官", "title": "CC-PM-INST", "duty": "项目与排期（PM / TL）",
+     "parent": "gm", "level": 2, "brain": "做"},
+    {"key": "dev", "name": "开发教官", "title": "CC-DEV-INST", "duty": "研发实现（BE / FE / IM）",
+     "parent": "gm", "level": 2, "brain": "做"},
+    {"key": "doc", "name": "文档教官", "title": "CC-DOC-INST", "duty": "文档标准与白皮书维护",
+     "parent": "gm", "level": 2, "brain": "做"},
+    {"key": "qa", "name": "测试教官", "title": "CC-QA-INST", "duty": "质量保障（QA / TE）",
+     "parent": "gm", "level": 2, "brain": "做"},
 ]
 
 MODES = ("web-real", "api-real")
+#: 执行体大类：网页版 / API / 组合（web+api 自定义智能体，如 pro5）/ 外部（本地程序、平台分身）
+KINDS = ("web", "api", "hybrid", "external")
+#: 状态口径：在岗 / 待命 / 暂停 / 离线。V1 默认「待命」，此处默认在岗。
+STATUSES = ("active", "standby", "paused", "offline")
 
 
 # ── 基础读写 ──────────────────────────────────────────────
@@ -130,7 +143,11 @@ def load_agents() -> list:
             "role_key": str(meta.get("role_key") or ""),
             "model": str(meta.get("model") or "deepseek-chat"),
             "site": str(meta.get("site") or "deepseek"),
+            "kind": str(meta.get("kind") or "web"),
+            "vendor": str(meta.get("vendor") or ""),
+            "instance_of": str(meta.get("instance_of") or ""),
             "capabilities": meta.get("capabilities") if isinstance(meta.get("capabilities"), list) else [],
+            "functions": meta.get("functions") if isinstance(meta.get("functions"), list) else [],
             "status": str(meta.get("status") or "active"),
             "note": str(meta.get("note") or ""),
         })
@@ -144,26 +161,79 @@ def get_agent(agent_id: str) -> dict:
     raise ValueError("名册里没有执行体：%s" % agent_id)
 
 
+def _clean_list(v) -> list:
+    """front-matter 的列表用逗号分隔，条目里不能带逗号，否则读回会被拆碎。"""
+    out = []
+    for x in (v or []):
+        s = str(x).strip().replace(",", "，")
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 def save_agent(meta: dict) -> dict:
-    """新增或更新一个执行体。id 必填且会做文件名安全化。"""
+    """新增或更新一个执行体。id 必填且会做文件名安全化。
+
+    更新时未给的字段沿用原值：界面上的「保存」不能把 kind/vendor/functions 悄悄清空。
+    """
     aid = str(meta.get("id") or "").strip()
     if not aid:
         raise ValueError("执行体必须有 id")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", aid):
         raise ValueError("id 只允许字母数字与 . _ -（<=40）")
+    p = paths.agents_dir() / ("%s.md" % aid)
+    old = {}
+    if p.is_file():
+        try:
+            old = fm_parse(p.read_text(encoding="utf-8"))
+        except OSError:
+            old = {}
+
+    def pick(key, default=None):
+        v = meta.get(key)
+        return old.get(key, default) if v is None or v == "" else v
+
+    kind = str(pick("kind", "web") or "web").strip()
+    if kind not in KINDS:
+        raise ValueError("kind 必须是 %s 之一" % "/".join(KINDS))
+    status = str(pick("status", "active") or "active").strip()
+    if status not in STATUSES:
+        raise ValueError("status 必须是 %s 之一" % "/".join(STATUSES))
+    inst = str(pick("instance_of", "") or "").strip()
+    if inst and not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", inst):
+        raise ValueError("instance_of 形态不对（<=40，字母数字 . _ -）")
     row = {
         "id": aid,
-        "name": str(meta.get("name") or aid),
-        "role_key": str(meta.get("role_key") or ""),
-        "model": str(meta.get("model") or "deepseek-chat"),
-        "site": str(meta.get("site") or "deepseek"),
-        "capabilities": [str(x) for x in (meta.get("capabilities") or [])],
-        "status": str(meta.get("status") or "active"),
-        "note": str(meta.get("note") or ""),
+        "name": str(pick("name", aid) or aid),
+        "role_key": str(pick("role_key", "") or ""),
+        "model": str(pick("model", "deepseek-chat") or "deepseek-chat"),
+        "site": str(pick("site", "deepseek") or "deepseek"),
+        "kind": kind,
+        "vendor": str(pick("vendor", "") or ""),
+        "instance_of": inst,
+        "capabilities": _clean_list(meta.get("capabilities")
+                                    if meta.get("capabilities") is not None
+                                    else old.get("capabilities")),
+        "functions": _clean_list(meta.get("functions")
+                                 if meta.get("functions") is not None
+                                 else old.get("functions")),
+        "status": status,
+        "note": str(pick("note", "") or ""),
     }
     body = "\n## 笔记\n\n- 由 AgentDesk 名册维护，正文只记与「怎么派活」有关的事。\n"
-    _atomic_write(paths.agents_dir() / ("%s.md" % aid), _fm_render(row, body))
+    _atomic_write(p, _fm_render(row, body))
     return row
+
+
+def update_agent(agent_id: str, **fields) -> dict:
+    """局部更新名册字段（状态 / 特殊功能 / 类型 / 分身归属），未给的字段原样保留。"""
+    cur = get_agent(agent_id)
+    merged = dict(cur)
+    for k in ("name", "role_key", "model", "site", "kind", "vendor",
+              "instance_of", "status", "note", "capabilities", "functions"):
+        if k in fields and fields[k] is not None:
+            merged[k] = fields[k]
+    return save_agent(merged)
 
 
 def role_catalog() -> list:
