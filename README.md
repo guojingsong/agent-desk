@@ -33,7 +33,7 @@ AgentDesk 是「智能体通道管理台」（管活由谁发出、发出后回�
 | 状态与设定 | 在岗/待命/暂停/离线；特殊设定、特别功能、温度、max_tokens、并发与日限额（`data/settings/`） | — |
 | 全量纳管 | 现有 DeepSeek 会话、站点目录、pro5 组合体、WorkBuddy/马维斯分身，幂等登记 | — |
 | 站点解析管理 | 20 站点 × 9 类选择器（input/send/reply/busy/new_chat/session_item/stop/file_input/toggle）；站点覆盖存 `data/parsers/`，只读探测命中数 | pro5 `adapters/generic.py` 同口径 |
-| 通用收发通道 | 非 DeepSeek 站点按 `parsers` 选择器填字/发送/收件；发送以「输入框清空」为唯一判据（placeholder 占位不算残留），收件只取最后一条助手消息 | 已真发验证 2 站有归档硬证据（豆包、WebBuddy）；WebBuddy 用 `Input.insertText`+真实 Enter 真发 3 轮（发送键 disabled 是假信号，见 PAT-13，归档 `docs/WebBuddy-3轮讨论-2026-11-17.md`）；另 7 站为会话内只读确认（元宝/智谱/秘塔/天工/通义/星火/360），**不算 verified**；其余未验证 |
+| 通用收发通道 | 非 DeepSeek 站点按 `parsers` 选择器填字/发送/收件；发送以「输入框清空」为唯一判据（placeholder 占位不算残留），收件只取最后一条助手消息 | 已真发验证 2 站有归档硬证据（豆包、WebBuddy）；WebBuddy 用 `Input.insertText`+真实 Enter 真发 3 轮（发送键 disabled 是假信号，见 PAT-13，归档 `docs/WebBuddy-3轮讨论-2026-11-17.md`）；2026-11-19 修复：点击 disabled 发送键会让编辑器失焦、随后 Enter 失效致误判 stuck，现 Enter 前重新聚焦（回归测试 `test_send_refocus_before_enter_after_disabled_button`）；另 7 站为会话内只读确认（元宝/智谱/秘塔/天工/通义/星火/360），**不算 verified**；其余未验证 |
 | 网页版会话绑定 | 新开标签页 → 发开场白 → 等 chat_id → 落绑定 | `ds_map_bind` / `project_activate` |
 | 网页版发件 | 写入输入框 → 触发发送 → 回读确认 | `ds_chat` / `chat_send` |
 | 网页版收件 | 定稿检测 + 稳定窗口 + 超时返回 `stable=false` | `ds_chat_wait` / `chat_pull` |
