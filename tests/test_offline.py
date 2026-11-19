@@ -565,6 +565,55 @@ def test_send_stuck_when_placeholder_not_stripped(env):
     assert r["ok"] is False and "向千问提问" in r["left"]
 
 
+def test_send_refocus_before_enter_after_disabled_button(env):
+    """WorkBuddy 发送键 disabled：点按钮会失焦，Enter 前必须重新聚焦输入框。
+
+    2026-11-19 实测：Slate 编辑器 + 真 disabled 的 aria-label=发送 按钮，
+    insertText 写内部 state 后真实 Enter 才发出；点 disabled 按钮让其失焦，
+    Enter 发给失焦元素 → 原文留在输入框 → 误判 stuck。修复在 Enter 前重新聚焦。
+    """
+    from agentdesk import generic_web
+
+    class SlateFocus(FakeSession):
+        sent = False
+        focused = False
+        click_happened = False
+        refocus_after_click = False
+
+        def eval(self, expr, timeout=0):
+            e = str(expr)
+            if "const snd" in e and "b.click()" in e:
+                self.click_happened = True
+                self.focused = False          # 点 disabled 按钮 → 失焦
+                return "clicked"
+            if "const ins" in e and "el.focus()" in e:   # _JS_FOCUS
+                if self.click_happened:
+                    self.refocus_after_click = True   # 关键：点按钮后又聚焦
+                self.focused = True
+                return "ok"
+            if "const ins" in e and "el.value != null" in e:
+                if not self.sent:
+                    return json.dumps({"t": "测试", "p": "向千问提问"},
+                                      ensure_ascii=False)
+                return json.dumps({"t": "\ufeff", "p": "向千问提问"},
+                                  ensure_ascii=False)
+            return ""
+
+        def call(self, method, params=None):
+            # 只有聚焦态下的 Enter 才真的发出（字母 a 的全选不算）
+            if (method == "Input.dispatchKeyEvent"
+                    and params and params.get("key") == "Enter"
+                    and params.get("type") == "keyDown" and self.focused):
+                self.sent = True
+            return {}
+
+    sess = SlateFocus()
+    r = generic_web.send(sess, "webbuddy", "测试", settle=0.01)
+    assert sess.refocus_after_click is True, "点发送按钮后必须重新聚焦输入框"
+    assert r["ok"] is True, "重新聚焦后真实 Enter 应发出消息"
+    assert sess.sent is True
+
+
 def test_archive_records_actual_site(env):
     registry.save_agent({"id": "web-kimi", "name": "Kimi", "role_key": "dev",
                          "site": "kimi", "kind": "web", "status": "active"})

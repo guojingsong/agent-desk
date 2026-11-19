@@ -303,7 +303,12 @@ def send(sess, site_id: str, text: str, settle: float = 0.8) -> dict:
     if not left.strip():
         return {"ok": True, "via": "button" if clicked else "enter", "left": "",
                 "insert_text": inserted}
-    # 再试一次真实回车
+    # 再试一次真实回车。先重新聚焦输入框：上面 _click_send 点了「发送」按钮，
+    # 对 WorkBuddy 这类按钮真 disabled 的站点，点击会让 Slate 编辑器失焦，
+    # 此时 Enter 发给了失焦元素 → 消息留在输入框 → 误判 stuck（2026-11-19 实测）。
+    # note 记载「disabled 是假信号：insertText 写内部 state + 真实 Enter 可真发」，
+    # 所以聚焦 + Enter 才是这条路径真正有效的发送方式。
+    sess.eval(_JS_FOCUS % json.dumps(ins), 6)
     if _press_enter_once(sess):
         time.sleep(max(0.5, settle))
         left = _input_left(sess, ins)
