@@ -93,11 +93,14 @@ def _prompt(package: str, order: dict) -> str:
         package.rstrip()
         + "\n\n---\n\n"
         + "你现在是这张卡的执行工人。要求：\n"
-        + "1. 严格按上面的「边界」写盘，越界会被工具拒绝；\n"
-        + "2. 做完必须自己跑一遍「完成标准与证据」里的命令，把真实输出留在结论里；\n"
-        + "3. 不要声称没跑过的结果，不要编造文件内容；\n"
-        + "4. 无法完成时，说清卡在哪一步、缺什么，不要硬撑。\n"
-        + "5. 结束时给一段「结论」：做了什么 / 产出位置 / 运行证据 / 没做什么。\n"
+        + "1. **先动手，再核对**：最多用 1-2 步了解目录，然后立刻按「目标」写文件。\n"
+        + "   实测教训：有工人连看 17 步文件、一个产出都没写就被迫收尾——\n"
+        + "   侦察不是进度，产出才是。\n"
+        + "2. 严格按上面的「边界」写盘，越界会被工具拒绝；\n"
+        + "3. 写完必须跑一遍「完成标准与证据」里的命令，把真实输出留在结论里；\n"
+        + "4. 不要声称没跑过的结果，不要编造文件内容；\n"
+        + "5. 无法完成时，说清卡在哪一步、缺什么，不要硬撑。\n"
+        + "6. 结束时给一段「结论」：做了什么 / 产出位置 / 运行证据 / 没做什么。\n"
     )
 
 
@@ -178,7 +181,12 @@ def work(project_root, agent_id: str, max_tasks: int = 1, dry: bool = False,
         pending = [x for x in pending
                    if not (x.get("order") or {}).get("assignee")
                    or (x.get("order") or {}).get("assignee") == agent_id]
+    # 语义澄清（2026-12-14 实测教训）：`worked` 只代表「循环正常结束」，
+    # **不代表任务完成**。P-01 那次 agent 侦察了 17 步、一个文件没写，
+    # agentloop 仍返回 ok=true —— 若把 worked 当成果，会误报「干了 2 张」。
+    # 真正的完成判定只有一个：主控用判据复核（collect）。
     out = {"ok": True, "root": str(root), "scanned": len(items),
+           "evidence_written": 0, "agent_ok": 0,
            "worked": 0, "skipped": 0, "items": []}
 
     if dry:
@@ -187,6 +195,10 @@ def work(project_root, agent_id: str, max_tasks: int = 1, dry: bool = False,
 
     for item in pending[:max(1, int(max_tasks))]:
         payload = work_one(root, agent_id, item, max_steps=max_steps)
+        # evidence_written：证据已落盘（无论 agent 说自己成没成）；
+        # agent_ok：agent 自认为正常结束。两者都不等于「任务完成」。
+        out["evidence_written"] += 1
+        out["agent_ok"] += 1 if payload.get("ok") else 0
         out["worked"] += 1 if payload.get("ok") else 0
         out["skipped"] += 0 if payload.get("ok") else 1
         out["items"].append({"code": payload.get("code"), "ok": payload.get("ok"),
@@ -194,6 +206,136 @@ def work(project_root, agent_id: str, max_tasks: int = 1, dry: bool = False,
                              "steps": payload.get("steps") or 0,
                              "evidence": str(item.get("evidence_path") or "")})
     return out
+
+
+# ── 常驻轮询 ─────────────────────────────────────────────────────────────
+
+LOCK_TMPL = ".worker-%s.lock"
+
+
+def _lock_path(project_root, agent_id: str) -> Path:
+    return dispatch_dir(project_root) / (LOCK_TMPL % agent_id)
+
+
+def _pid_alive(pid: int) -> bool:
+    """跨平台判活：Windows 用 OpenProcess，其余用信号 0。"""
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED = 0x1000
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+            if not h:
+                return False
+            code = wintypes.DWORD()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return bool(ok) and code.value == 259   # STILL_ACTIVE
+        os.kill(pid, 0)
+        return True
+    except Exception:  # noqa: BLE001 - 判活失败按「死」处理，宁可让新实例接管
+        return False
+
+
+def acquire_lock(project_root, agent_id: str) -> tuple[bool, str]:
+    """单实例锁：同一工程里同一个人工不应并发跑两个 loop。
+
+    为什么必须有：两个 loop 同时 scan 会看到同一张工单，各跑一遍模型——
+    token 双倍消耗，还可能出现两份互相矛盾的证据。
+    崩溃残留（pid 已死）自动接管，不要求人工删锁。
+    """
+    p = _lock_path(project_root, agent_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.is_file():
+        try:
+            info = json.loads(p.read_text(encoding="utf-8"))
+            old = int(info.get("pid") or 0)
+        except (OSError, ValueError):
+            old = 0
+        if old and old != os.getpid() and _pid_alive(old):
+            return False, "已有同名工人进程在跑（pid=%s）：%s" % (old, p)
+    p.write_text(json.dumps({"pid": os.getpid(), "agent": agent_id,
+                             "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                            ensure_ascii=False), encoding="utf-8")
+    return True, ""
+
+
+def release_lock(project_root, agent_id: str) -> None:
+    p = _lock_path(project_root, agent_id)
+    try:
+        if p.is_file():
+            info = json.loads(p.read_text(encoding="utf-8"))
+            if int(info.get("pid") or 0) == os.getpid():
+                p.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def loop(project_root, agent_id: str, interval: float = 30, idle_exit: int = 0,
+         max_total: int = 0, max_steps: int = 10, dry: bool = False,
+         stop_event=None, max_rounds: int = 0) -> dict:
+    """常驻轮询：有活就干，没活等 `interval` 秒。
+
+    退出条件（任一）：
+      * `stop_event` 被置位（Ctrl+C / 外部停止）；
+      * 连续 `idle_exit` 轮没活（0 = 永不）；
+      * 累计干满 `max_total` 张（0 = 不限）；
+      * 跑满 `max_rounds` 轮（0 = 不限，测试用）。
+
+    锁在进入时取、退出时释放；取不到锁立即返回（不排队，避免两个进程互相等）。
+    """
+    root = Path(project_root).resolve()
+    got, why = acquire_lock(root, agent_id)
+    if not got:
+        return {"ok": False, "why": why, "rounds": 0, "worked": 0}
+    worked_total = idle_rounds = rounds = 0
+    started = time.time()
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                why_stop = "收到停止信号"
+                break
+            rounds += 1
+            out = work(root, agent_id, max_tasks=1, dry=dry, max_steps=max_steps)
+            # 「处理过」= 有工单被领取并落了证据（evidence_written），
+            # 不是「干成了」。完成与否由主控判据决定。
+            handled = int(out.get("evidence_written",
+                                  int(out.get("worked") or 0) + int(out.get("skipped") or 0)))
+            if handled:
+                worked_total += handled
+                idle_rounds = 0
+            else:
+                idle_rounds += 1
+
+            if max_total and worked_total >= max_total:
+                why_stop = "已交 %d 份证据" % max_total
+                break
+            if max_rounds and rounds >= max_rounds:
+                why_stop = "已跑满 %d 轮" % max_rounds
+                break
+            if idle_exit and idle_rounds >= idle_exit:
+                why_stop = "连续 %d 轮无活" % idle_exit
+                break
+            if not handled:
+                _sleep(interval, stop_event)
+        else:  # pragma: no cover - 上面的 break 总会先命中
+            why_stop = "结束"
+    finally:
+        release_lock(root, agent_id)
+    return {"ok": True, "agent": agent_id, "root": str(root), "why_stop": why_stop,
+            "rounds": rounds, "worked": worked_total,
+            "elapsed_s": round(time.time() - started, 1)}
+
+
+def _sleep(seconds: float, stop_event=None) -> None:
+    """可被 stop_event 打断的等待（Ctrl+C 也要能立刻退）。"""
+    end = time.time() + max(0.0, float(seconds))
+    while time.time() < end:
+        if stop_event is not None and stop_event.is_set():
+            return
+        time.sleep(min(0.2, max(0.0, end - time.time())))
 
 
 def selfcheck() -> int:

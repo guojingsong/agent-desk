@@ -309,6 +309,13 @@ def main(argv: list = None) -> int:
     ap.add_argument("--worker-any", action="store_true",
                     help="领所有工单（默认只领 assignee 为空或自己的，避免抢活）")
     ap.add_argument("--worker-steps", type=int, default=10, help="单张最多几步（默认 10）")
+    ap.add_argument("--worker-loop", action="store_true",
+                    help="常驻轮询：有活就干，没活等 --worker-interval 秒")
+    ap.add_argument("--worker-interval", type=float, default=30.0, help="空闲轮询间隔秒（默认 30）")
+    ap.add_argument("--worker-idle-exit", type=int, default=0,
+                    help="连续 N 轮无活则退出（0 = 永不退出）")
+    ap.add_argument("--worker-max-total", type=int, default=0,
+                    help="累计干满 N 张则退出（0 = 不限）")
     ap.add_argument("--worker-selftest", action="store_true", help="工人模式离线自检")
     a = ap.parse_args(argv)
 
@@ -319,10 +326,33 @@ def main(argv: list = None) -> int:
         from . import worker
         agent_id = (a.worker_agent or "ds-qa-1").strip()
         try:
-            out = worker.work(a.worker, agent_id, max_tasks=a.worker_max,
-                              dry=a.worker_dry, force=a.worker_force,
-                              max_steps=a.worker_steps,
-                              any_assignee=a.worker_any)
+            if a.worker_loop:
+                import signal
+                import threading
+                stop = threading.Event()
+
+                def _on_term(signum, frame):     # noqa: ARG001 - 回调签名固定
+                    stop.set()
+
+                for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+                    if sig is not None:
+                        try:
+                            signal.signal(sig, _on_term)
+                        except (ValueError, OSError):
+                            pass          # 非主线程 / 平台不支持时忽略
+                out = worker.loop(a.worker, agent_id, interval=a.worker_interval,
+                                  idle_exit=a.worker_idle_exit,
+                                  max_total=a.worker_max_total,
+                                  max_steps=a.worker_steps,
+                                  dry=a.worker_dry, stop_event=stop)
+            else:
+                out = worker.work(a.worker, agent_id, max_tasks=a.worker_max,
+                                  dry=a.worker_dry, force=a.worker_force,
+                                  max_steps=a.worker_steps,
+                                  any_assignee=a.worker_any)
+        except KeyboardInterrupt:
+            print(json.dumps({"ok": True, "why_stop": "用户中断"}, ensure_ascii=False))
+            return 0
         except Exception as exc:  # noqa: BLE001 - 工人启动失败要给可读原因
             print(json.dumps({"ok": False,
                               "why": "%s: %s" % (type(exc).__name__, str(exc)[:400])},

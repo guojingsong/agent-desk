@@ -1577,3 +1577,79 @@ def test_worker_does_not_steal_others_work(tmp_path, monkeypatch):
     assert [x["code"] for x in a["items"]] == ["MINE", "FREE"]
     b = worker.work(tmp_path, "ds-qa-1", dry=True, any_assignee=True)
     assert [x["code"] for x in b["items"]] == ["MINE", "OTHER", "FREE"]
+
+
+# ── 常驻轮询（worker.loop）：单实例 + 退出条件 ──────────────────────────
+import os  # noqa: E402  (loop 测试要用 getpid 伪造活跃锁)
+
+def _job(tmp_path, code, assignee="ds-qa-1"):
+    from agentdesk import worker
+    d = worker.dispatch_dir(tmp_path)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ("%s.order.json" % code)).write_text(json.dumps({
+        "code": code, "assignee": assignee,
+        "package": "collab/dispatch/%s.md" % code}), encoding="utf-8")
+    (d / ("%s.md" % code)).write_text("# pkg\n", encoding="utf-8")
+
+
+def test_loop_refuses_second_instance(tmp_path):
+    """同工程同名工人只能有一个 loop，否则同张工单会被跑两遍、烧双份 token。"""
+    from agentdesk import worker
+    worker.dispatch_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    # 伪造一个仍存活的 pid（用当前进程，模拟「另一个活着的工人」）
+    (worker.dispatch_dir(tmp_path) / (worker.LOCK_TMPL % "ds-qa-1")).write_text(
+        json.dumps({"pid": os.getpid() + 100000, "agent": "ds-qa-1"}), encoding="utf-8")
+
+    real = worker._pid_alive
+    worker._pid_alive = lambda pid: True          # 假设那个 pid 活着
+    try:
+        out = worker.loop(tmp_path, "ds-qa-1", interval=0, max_rounds=1)
+    finally:
+        worker._pid_alive = real
+    assert out["ok"] is False and "已有同名工人" in out["why"]
+
+
+def test_loop_reclaims_dead_lock(tmp_path, monkeypatch):
+    """崩溃残留（pid 已死）要能自动接管，不能要求人工删锁。"""
+    from agentdesk import worker
+    worker.dispatch_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    (worker.dispatch_dir(tmp_path) / (worker.LOCK_TMPL % "ds-qa-1")).write_text(
+        json.dumps({"pid": 999999, "agent": "ds-qa-1"}), encoding="utf-8")
+    monkeypatch.setattr(worker, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(worker, "work", lambda *a, **k: {"ok": True, "worked": 0, "skipped": 0})
+    out = worker.loop(tmp_path, "ds-qa-1", interval=0, idle_exit=1, max_rounds=5)
+    assert out["ok"] is True and out["why_stop"] == "连续 1 轮无活"
+
+
+def test_loop_exits_when_idle(tmp_path, monkeypatch):
+    from agentdesk import worker
+    _job(tmp_path, "I-1")
+    monkeypatch.setattr(worker, "work", lambda *a, **k: {"ok": True, "worked": 0, "skipped": 0})
+    out = worker.loop(tmp_path, "ds-qa-1", interval=0, idle_exit=2, max_rounds=10)
+    assert out["why_stop"] == "连续 2 轮无活" and out["rounds"] == 2
+
+
+def test_loop_stops_after_max_total(tmp_path, monkeypatch):
+    from agentdesk import worker
+    _job(tmp_path, "M-1")
+    monkeypatch.setattr(worker, "work", lambda *a, **k: {"ok": True, "worked": 1, "skipped": 0})
+    out = worker.loop(tmp_path, "ds-qa-1", interval=0, max_total=2, max_rounds=10)
+    assert out["why_stop"] == "已交 2 份证据" and out["worked"] == 2
+
+
+def test_loop_stop_event_breaks_promptly(tmp_path, monkeypatch):
+    """Ctrl+C / 停止信号必须立刻退，不能等满 interval。"""
+    from agentdesk import worker
+    monkeypatch.setattr(worker, "work", lambda *a, **k: {"ok": True, "worked": 0, "skipped": 0})
+    ev = __import__("threading").Event()
+    ev.set()
+    out = worker.loop(tmp_path, "ds-qa-1", interval=30, max_rounds=10, stop_event=ev)
+    assert out["why_stop"] == "收到停止信号" and out["elapsed_s"] < 5
+
+
+def test_loop_releases_lock_on_exit(tmp_path, monkeypatch):
+    from agentdesk import worker
+    monkeypatch.setattr(worker, "work", lambda *a, **k: {"ok": True, "worked": 0, "skipped": 0})
+    worker.loop(tmp_path, "ds-qa-1", interval=0, idle_exit=1, max_rounds=3)
+    lock = worker.dispatch_dir(tmp_path) / (worker.LOCK_TMPL % "ds-qa-1")
+    assert not lock.exists(), "退出后必须释放锁，否则下次起不来"
