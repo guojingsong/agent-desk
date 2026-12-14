@@ -267,6 +267,36 @@ def _restore_api_key_env(prev) -> None:
         os.environ["DEEPSEEK_API_KEY"] = prev
 
 
+def allowed_roots() -> list:
+    """允许的作业根：默认 `data/work`，外加 `AGENTDESK_WORK_ROOTS` 显式授权的工程根。
+
+    为什么不是「任意路径」：围栏的意义是**默认拒绝**。真实工程要派活，必须由
+    调用方在环境里点名授权（分号分隔）——给路径 = 授权，不给 = 不干活。
+    这和 SSH authorized_keys 同一口径，不是「配置一次就全放开」。
+    """
+    roots = [(paths.data() / "work").resolve()]
+    raw = os.environ.get("AGENTDESK_WORK_ROOTS", "").strip()
+    for part in raw.replace("\n", ";").split(";"):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            roots.append(Path(s).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def _root_allowed(r: Path) -> bool:
+    for base in allowed_roots():
+        try:
+            r.relative_to(base)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def run_loop(agent_id: str, task: str, allow_write: bool = True,
              max_steps: int = 0, root: str = "", model: str = DEFAULT_MODEL) -> dict:
     """跑一次带围栏的工具循环。trace 由 agentloop 落到作业根的 collab/agent-runs/。"""
@@ -275,11 +305,12 @@ def run_loop(agent_id: str, task: str, allow_write: bool = True,
         raise ValueError("没有任务要跑")
     # 围栏先于外部依赖：越界根必须在读密钥之前就被拒，否则「没有 key」会掩盖越权请求。
     r = Path(root).expanduser().resolve() if root else work_root(agent_id)
-    base = (paths.data() / "work").resolve()
-    try:
-        r.relative_to(base)
-    except ValueError:
-        raise ValueError("作业根必须落在 %s 之内（拒绝越过围栏）：%s" % (base, r))
+    if not _root_allowed(r):
+        raise ValueError(
+            "作业根不在允许范围（拒绝越过围栏）：%s\n"
+            "  默认只允许 %s 之内；要派到真实工程，用 AGENTDESK_WORK_ROOTS "
+            "显式列出授权根（分号分隔，如 D:/proj/a;D:/proj/b）。"
+            % (r, (paths.data() / "work").resolve()))
     if not api_key():
         raise ValueError("没有 DeepSeek API Key：设置 DEEPSEEK_API_KEY 或写入工程根 .env")
     r.mkdir(parents=True, exist_ok=True)

@@ -1491,3 +1491,89 @@ def test_run_loop_restores_absent_key(env, monkeypatch):
     api_channel.run_loop("ds-test2", "做一件事")
     assert seen["key"] == "resolved-from-file"
     assert "DEEPSEEK_API_KEY" not in os.environ, "不能留下全局污染"
+
+
+# ── 工人进程（worker）：目录契约 + 显式授权 ──────────────
+
+def test_allowed_roots_default_deny_and_explicit_allow(tmp_path, monkeypatch):
+    """围栏默认只认 data/work；显式授权的根才放行——给路径=授权，不给=不干活。"""
+    monkeypatch.delenv("AGENTDESK_WORK_ROOTS", raising=False)
+    assert not api_channel._root_allowed(tmp_path.resolve())
+
+    monkeypatch.setenv("AGENTDESK_WORK_ROOTS", str(tmp_path))
+    assert api_channel._root_allowed(tmp_path.resolve())
+    # 子目录继承授权，兄弟目录不继承
+    (tmp_path / "sub").mkdir()
+    assert api_channel._root_allowed((tmp_path / "sub").resolve())
+    assert not api_channel._root_allowed(tmp_path.parent.resolve())
+
+
+def test_worker_scan_skips_done_and_flags_broken(tmp_path):
+    from agentdesk import worker
+    d = worker.dispatch_dir(tmp_path)
+    d.mkdir(parents=True)
+    (d / "A.order.json").write_text('{"code":"A","package":"collab/dispatch/A.md"}',
+                                    encoding="utf-8")
+    (d / "B.order.json").write_text("{bad", encoding="utf-8")
+    assert [x["code"] for x in worker.scan(tmp_path)] == ["A", "B"]
+
+    (d / "A.evidence.json").write_text("{}", encoding="utf-8")
+    codes = [x["code"] for x in worker.scan(tmp_path)]
+    assert codes == ["B"], "已有证据的工单默认跳过"
+    assert worker.scan(tmp_path, include_done=True)[0]["done"] is True
+
+
+def test_worker_failure_still_writes_evidence(tmp_path, monkeypatch):
+    """跑挂了也必须留下可核原因，不能让卡静默停在 claimed。"""
+    from agentdesk import worker
+    d = worker.dispatch_dir(tmp_path)
+    d.mkdir(parents=True)
+    (d / "X.order.json").write_text(
+        '{"code":"X","task_id":"tk-1","package":"collab/dispatch/missing.md"}',
+        encoding="utf-8")
+    item = [x for x in worker.scan(tmp_path) if x["code"] == "X"][0]
+    res = worker.work_one(tmp_path, "ds-qa-1", item)
+    assert res["ok"] is False and "工作包不存在" in res["error"]
+    ev = (d / "X.evidence.json").read_text(encoding="utf-8")
+    assert '"ok": false' in ev and "工作包不存在" in ev
+
+
+def test_worker_dry_does_not_call_model(tmp_path, monkeypatch):
+    """dry 只列清单，绝不能触发模型调用（避免盘点一次烧一次 token）。"""
+    from agentdesk import worker
+    d = worker.dispatch_dir(tmp_path)
+    d.mkdir(parents=True)
+    (d / "Y.order.json").write_text('{"code":"Y","package":"collab/dispatch/Y.md"}',
+                                    encoding="utf-8")
+
+    def boom(*a, **k):
+        raise AssertionError("dry 模式不应调用 run_loop")
+
+    monkeypatch.setattr(api_channel, "run_loop", boom)
+    out = worker.work(tmp_path, "ds-qa-1", dry=True)
+    assert out["ok"] is True and len(out["items"]) == 1
+
+
+def test_worker_does_not_steal_others_work(tmp_path, monkeypatch):
+    """多工人并发时不能抢单：assignee 是别人就跳过，空的才算公共。"""
+    from agentdesk import worker
+    d = worker.dispatch_dir(tmp_path)
+    d.mkdir(parents=True)
+    for code, assignee in (("MINE", "ds-qa-1"), ("OTHER", "ds-arch-1"), ("FREE", "")):
+        (d / ("%s.order.json" % code)).write_text(json.dumps({
+            "code": code, "assignee": assignee,
+            "package": "collab/dispatch/%s.md" % code}), encoding="utf-8")
+        (d / ("%s.md" % code)).write_text("# pkg\n", encoding="utf-8")
+
+    mine = [x["code"] for x in worker.scan(tmp_path) if not (x.get("order") or {}).get("assignee")
+            or (x.get("order") or {}).get("assignee") == "ds-qa-1"]
+    assert mine == ["MINE", "FREE"], mine
+
+    def boom(*a, **k):
+        raise AssertionError("dry 不应跑模型")
+
+    monkeypatch.setattr(api_channel, "run_loop", boom)
+    a = worker.work(tmp_path, "ds-qa-1", dry=True)
+    assert [x["code"] for x in a["items"]] == ["MINE", "FREE"]
+    b = worker.work(tmp_path, "ds-qa-1", dry=True, any_assignee=True)
+    assert [x["code"] for x in b["items"]] == ["MINE", "OTHER", "FREE"]

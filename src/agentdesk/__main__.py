@@ -300,8 +300,36 @@ def main(argv: list = None) -> int:
     ap.add_argument("--sites", default="", metavar="动作",
                     help="共用站点真值（管理端，唯一写方）："
                          "list / enable=<id> / disable=<id> / probe[=id,id]")
+    ap.add_argument("--worker", nargs="?", const=".", metavar="PROJECT_ROOT",
+                    help="工人模式：消费该工程的 collab/dispatch/ 工作单，干完写证据")
+    ap.add_argument("--worker-agent", default="", help="以哪个执行体身份领活（默认 ds-qa-1）")
+    ap.add_argument("--worker-max", type=int, default=1, help="本次最多干几张（默认 1）")
+    ap.add_argument("--worker-dry", action="store_true", help="只列待办工单，不跑模型")
+    ap.add_argument("--worker-force", action="store_true", help="重干已有证据的工单")
+    ap.add_argument("--worker-any", action="store_true",
+                    help="领所有工单（默认只领 assignee 为空或自己的，避免抢活）")
+    ap.add_argument("--worker-steps", type=int, default=10, help="单张最多几步（默认 10）")
+    ap.add_argument("--worker-selftest", action="store_true", help="工人模式离线自检")
     a = ap.parse_args(argv)
 
+    if a.worker_selftest:
+        from . import worker
+        return worker.selfcheck()
+    if a.worker is not None:
+        from . import worker
+        agent_id = (a.worker_agent or "ds-qa-1").strip()
+        try:
+            out = worker.work(a.worker, agent_id, max_tasks=a.worker_max,
+                              dry=a.worker_dry, force=a.worker_force,
+                              max_steps=a.worker_steps,
+                              any_assignee=a.worker_any)
+        except Exception as exc:  # noqa: BLE001 - 工人启动失败要给可读原因
+            print(json.dumps({"ok": False,
+                              "why": "%s: %s" % (type(exc).__name__, str(exc)[:400])},
+                             ensure_ascii=False, indent=2))
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
     if a.selftest:
         return selftest()
     if a.zero_dep:
