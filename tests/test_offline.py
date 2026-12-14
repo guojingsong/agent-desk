@@ -1444,3 +1444,50 @@ def test_activate_waits_for_react_input_after_reopen(env, monkeypatch):
     r = web_channel.activate("webbuddy")
     assert r["ok"] is True and r["mode"] == "restarted", r
     assert hits["n"] >= 2, "应轮询到输入框出现，而不是第一次就放弃"
+
+
+# ── API 通道 → agent loop 的凭据注入 ─────────────────────
+# 实测缺陷（2026-12-14）：api_channel.call() 有「env → 工程根 .env → 外部 .env」
+# 三级回退，但 agentloop._chat() 只认环境变量。结果 API 通道单轮对话正常、
+# run_loop 直接报「没有 API Key」——第二条执行通道卡在凭据来源，不是模型能力。
+
+def test_run_loop_injects_key_and_restores(env, monkeypatch):
+    """run_loop 必须把通道层的 key 注入给引擎层，并在结束后还原环境。"""
+    from agentdesk import agentloop
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "from-env-xxxx")
+    seen = {}
+
+    def fake_run(root, task, **kw):
+        seen["key"] = __import__("os").environ.get("DEEPSEEK_API_KEY")
+        return {"ok": True, "steps": 1, "final": "done", "trace": [], "usage": {}}
+
+    monkeypatch.setattr(agentloop, "run", fake_run)
+    registry.save_agent({"id": "ds-test", "name": "测试体", "role_key": "qa",
+                         "kind": "api", "site": "api", "status": "active"})
+    r = api_channel.run_loop("ds-test", "做一件小事", allow_write=True, max_steps=2)
+    assert r["ok"] is True
+    assert seen["key"] == "from-env-xxxx", "引擎层必须拿到 key"
+    import os
+    assert os.environ.get("DEEPSEEK_API_KEY") == "from-env-xxxx", "结束后必须还原原值"
+
+
+def test_run_loop_restores_absent_key(env, monkeypatch):
+    """原本没有环境变量时，结束后不能留下一个凭空出现的 key。"""
+    from agentdesk import agentloop
+    import os
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(api_channel, "api_key", lambda: "resolved-from-file")
+    seen = {}
+
+    def fake_run(root, task, **kw):
+        seen["key"] = os.environ.get("DEEPSEEK_API_KEY")
+        return {"ok": True, "steps": 1, "final": "", "trace": [], "usage": {}}
+
+    monkeypatch.setattr(agentloop, "run", fake_run)
+    registry.save_agent({"id": "ds-test2", "name": "测试体2", "role_key": "qa",
+                         "kind": "api", "site": "api", "status": "active"})
+    api_channel.run_loop("ds-test2", "做一件事")
+    assert seen["key"] == "resolved-from-file"
+    assert "DEEPSEEK_API_KEY" not in os.environ, "不能留下全局污染"

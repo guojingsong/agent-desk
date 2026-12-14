@@ -240,6 +240,33 @@ def work_root(agent_id: str) -> Path:
     return paths.data() / "work" / agent_id
 
 
+def _with_api_key_env():
+    """把本通道解析到的 key 临时注入 `DEEPSEEK_API_KEY`，供 agentloop 使用。
+
+    为什么需要这一层：`api_channel.call()` 自己有两级回退（env → 工程根 .env →
+    agentdesk.json 引用的外部 .env），但 `agentloop._chat()` **只认环境变量**。
+    实测后果（2026-12-14）：API 通道单轮对话正常，`run_loop` 却直接
+    「没有 DeepSeek API Key」——第二条执行通道卡在这里，而不是卡在模型能力上。
+
+    分层立场：凭据来源是**通道层**的事，引擎层只认环境变量；不把
+    agentdesk.json 的知识塞进 agentloop（它要保持可独立私有化）。
+    用完必须还原，不留全局污染（同 P1-7 的教训：全局状态残留会污染后续调用）。
+    """
+    key = api_key()
+    if not key:
+        return None
+    prev = os.environ.get("DEEPSEEK_API_KEY")
+    os.environ["DEEPSEEK_API_KEY"] = key
+    return prev
+
+
+def _restore_api_key_env(prev) -> None:
+    if prev is None:
+        os.environ.pop("DEEPSEEK_API_KEY", None)
+    else:
+        os.environ["DEEPSEEK_API_KEY"] = prev
+
+
 def run_loop(agent_id: str, task: str, allow_write: bool = True,
              max_steps: int = 0, root: str = "", model: str = DEFAULT_MODEL) -> dict:
     """跑一次带围栏的工具循环。trace 由 agentloop 落到作业根的 collab/agent-runs/。"""
@@ -257,15 +284,19 @@ def run_loop(agent_id: str, task: str, allow_write: bool = True,
         raise ValueError("没有 DeepSeek API Key：设置 DEEPSEEK_API_KEY 或写入工程根 .env")
     r.mkdir(parents=True, exist_ok=True)
     agent = registry.get_agent(agent_id)
-    res = agentloop.run(
-        str(r), body,
-        role_name=registry.role_name(agent.get("role_key") or agent_id),
-        proj_name=agent.get("name") or agent_id,
-        goal=str(agent.get("note") or ""),
-        allow_write=bool(allow_write),
-        max_steps=int(max_steps or agentloop.MAX_STEPS_DEFAULT),
-        model=str(model or DEFAULT_MODEL),
-    )
+    prev_key = _with_api_key_env()
+    try:
+        res = agentloop.run(
+            str(r), body,
+            role_name=registry.role_name(agent.get("role_key") or agent_id),
+            proj_name=agent.get("name") or agent_id,
+            goal=str(agent.get("note") or ""),
+            allow_write=bool(allow_write),
+            max_steps=int(max_steps or agentloop.MAX_STEPS_DEFAULT),
+            model=str(model or DEFAULT_MODEL),
+        )
+    finally:
+        _restore_api_key_env(prev_key)
     res["agent"] = agent_id
     res["work_root"] = str(r)
     res["mode"] = "agent-loop"
