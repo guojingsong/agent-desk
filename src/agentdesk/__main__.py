@@ -242,7 +242,8 @@ def show_list() -> int:
     for r in rows:
         print("%-14s %-12s %-8s %-9s %s" % (
             r["id"][:14], (r["name"] or "")[:12], (r["role_key"] or "—")[:8],
-            ("网页" if r["mode"] == "web-real" else ("API" if r["mode"] == "api-real" else "未绑定")),
+            ("目录" if r["mode"] == "dir-real" else
+             ("网页" if r["mode"] == "web-real" else ("API" if r["mode"] == "api-real" else "未绑定"))),
             r["chat_id"] or "—"))
     return 0
 

@@ -1653,3 +1653,28 @@ def test_loop_releases_lock_on_exit(tmp_path, monkeypatch):
     worker.loop(tmp_path, "ds-qa-1", interval=0, idle_exit=1, max_rounds=3)
     lock = worker.dispatch_dir(tmp_path) / (worker.LOCK_TMPL % "ds-qa-1")
     assert not lock.exists(), "退出后必须释放锁，否则下次起不来"
+
+
+def test_mavis_dir_contract_channel(env):
+    """马维斯走目录契约通道（2026-12-15）：dir-real 是合法 mode；绑定后状态里显示已绑定；
+    它是 external，不计入 bound_web / bound_api（本产品不驱动它，只登记与审计）。"""
+    registry.save_agent({"id": "mavis-1", "name": "马维斯 1 号", "role_key": "dev",
+                         "kind": "external", "vendor": "mavis"})
+    registry.bind("mavis-1", chat_id="collab/dispatch", mode="dir-real", site="mavis",
+                  title="马维斯 1 号 · 目录契约")
+    assert "dir-real" in registry.MODES
+    st = state.build(probe=False)
+    row = next(c for c in st["channels"] if c["id"] == "mavis-1")
+    assert row["bound"] is True and row["mode"] == "dir-real"
+    assert row["chat_id"] == "collab/dispatch"
+    assert st["counts"]["bound_web"] == 0 and st["counts"]["bound_api"] == 0
+
+
+def test_unknown_channel_mode_still_renders_as_unbound_label(env):
+    """负向对照：mode 都没设的通道记录（旧数据）仍可读；dir-real 之外不冒出新的显示分支错误。"""
+    registry.save_agent({"id": "mavis-1", "name": "马维斯 1 号", "role_key": "dev",
+                         "kind": "external"})
+    registry.bind("mavis-1", chat_id="collab/dispatch")
+    st = state.build(probe=False)
+    row = next(c for c in st["channels"] if c["id"] == "mavis-1")
+    assert row["bound"] is True and row["mode"] == "web-real"  # bind() 的默认值

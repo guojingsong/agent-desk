@@ -863,7 +863,7 @@ function render(st){
 
   var opts = st.channels.map(function(c){
     return '<option value="'+esc(c.id)+'">'+esc(c.name)+' · '+esc(c.id)+
-      (c.bound?' ['+(c.mode==='api-real'?'API':'网页')+']':' [未绑定]')+'</option>';}).join('');
+      (c.bound?' ['+(c.mode==='api-real'?'API':(c.mode==='dir-real'?'目录':'网页'))+']':' [未绑定]')+'</option>';}).join('');
   ['ch-target','ar-target'].forEach(function(id){
     var el=document.getElementById(id); if(el) el.innerHTML=opts;});
 
@@ -1021,7 +1021,7 @@ function renderCockpit(st){
   var ov = '<table><tr><th>执行体</th><th>角色</th><th>通道</th><th>绑定</th><th>证据</th><th>最近</th></tr>';
   if(!rowsOv.length){ ov += '<tr><td colspan=6 class="hint">名册为空：先到「名册」页加一个执行体。</td></tr>'; }
   shownOv.forEach(function(c){
-    var ch = c.bound ? (c.mode==='api-real'?'API 通道':'网页版') : '未绑定';
+    var ch = c.bound ? (c.mode==='api-real'?'API 通道':(c.mode==='dir-real'?'目录契约':'网页版')) : '未绑定';
     var lv = attIds[c.id];
     var rc = lv==='bad'?'row-bad':(lv==='warn'?'row-warn':'');
     var ev = evMap[c.id]||{state:'none',label:'无证据'};

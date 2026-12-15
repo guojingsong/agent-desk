@@ -48,7 +48,9 @@ ROLE_CATALOG = [
      "parent": "gm", "level": 2, "brain": "做"},
 ]
 
-MODES = ("web-real", "api-real")
+#: 通道形态：web-real 网页版（CDP）/ api-real API / dir-real 目录契约（外部桌面执行体，如马维斯：
+#: 本机没有可接的 API，通道 = collab/dispatch 下的工作包 + 证据文件，人转达、主控收件验收）
+MODES = ("web-real", "api-real", "dir-real")
 #: 执行体大类：网页版 / API / 组合（web+api 自定义智能体，如 pro5）/ 外部（本地程序、平台分身）
 KINDS = ("web", "api", "hybrid", "external")
 #: 状态口径：在岗 / 待命 / 暂停 / 离线。V1 默认「待命」，此处默认在岗。
