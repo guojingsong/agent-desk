@@ -1091,6 +1091,8 @@ def test_every_action_reachable_offline(env, monkeypatch):
         ("lifecycle_stop", {"id": "mavis-1"}),
         ("lifecycle_restart", {"id": "mavis-1"}),
         ("lifecycle_verify", {"id": "mavis-1"}),
+        ("lifecycle_prompt", {"id": "mavis-1"}),
+        ("lifecycle_set_rules", {"id": "mavis-1", "rules": "全表用例规则"}),
         ("host_control", {"vendor": "nope", "action": "start"}),
     ]
     assert {n for n, _ in steps} == set(srv.ACTIONS), "ACTIONS 表增减后必须同步本用例"
@@ -1802,3 +1804,58 @@ def test_agent_update_preserves_notes(env):
     registry.update_agent("dev-1", status="paused")
     txt = p.read_text(encoding="utf-8")
     assert "重要笔记：派工走 M1.md" in txt and "status: paused" in txt
+
+
+# ── 启动提示词与能力规则（2026-12-23 管理画面设置）────────────
+
+def test_launch_prompt_contains_mgmt_path_name_and_rules(env, tmp_path):
+    """提示词结构：管理路径在前，下面紧跟智能体名称与能力规则，再给工作包/交付路径。"""
+    disp = _mk_slot(tmp_path, "mavis-1")
+    out = lifecycle.launch_prompt("mavis-1")
+    p = out["prompt"]
+    assert out["ok"] is True and out["custom"] is False
+    assert "管理路径：" + lifecycle._winpath(disp) in p
+    assert "智能体名称：马维斯 1 号（mavis-1）" in p
+    assert "能力规则：" in p and "M1.md" in p
+    assert "deliveries\\M1\\" in p
+    assert p.index("管理路径：") < p.index("智能体名称：") < p.index("能力规则：")
+
+
+def test_rules_customizable_and_prompt_follows(env, tmp_path):
+    """能力规则可改：保存后提示词与投影同步更新；恢复默认回到内置模板。"""
+    _mk_slot(tmp_path, "mavis-1")
+    before = lifecycle.launch_prompt("mavis-1")["rules"]
+    custom = "先读工作包\n只改独占范围；\n不代 owner 决策"
+    res = lifecycle.set_rules("mavis-1", custom)
+    assert res["ok"] and res["custom"] is True and res["rules"] == custom
+    p = lifecycle.launch_prompt("mavis-1")["prompt"]
+    assert "只改独占范围；" in p and before.split("\n")[0] not in p
+    st = state.build(probe=False)
+    u = next(x for x in st["lifecycle"]["units"] if x["id"] == "mavis-1")
+    assert u["rules_custom"] is True and "只改独占范围；" in u["prompt"]
+    res2 = lifecycle.set_rules("mavis-1", "", reset=True)
+    assert res2["custom"] is False
+    assert res2["rules"] == lifecycle.default_rules(lifecycle.find_unit("mavis-1"))
+    assert "独占写范围" in lifecycle.launch_prompt("mavis-1")["prompt"]
+
+
+def test_launch_prompt_tccloud_uses_remote_dir_not_l_drive(env):
+    """腾讯云看不到 L 盘：提示词里的管理路径与交付路径必须走 C:/rhgc/w3，不出现 L 盘路径。"""
+    p = lifecycle.launch_prompt("workbuddy-3")["prompt"]
+    assert "管理路径：C:\\rhgc\\w3" in p
+    assert "C:\\rhgc\\w3\\inbox\\WB3.md" in p and "C:\\rhgc\\w3\\outbox\\" in p
+    assert "L:\\" not in p and "L:/" not in p
+
+
+def test_launch_prompt_api_unit_lists_members_and_models(env):
+    p = lifecycle.launch_prompt("deepseek-api")["prompt"]
+    assert "智能体名称：DeepSeek API（api-chat / api-reasoner）" in p
+    assert "deepseek-chat" in p and "deepseek-reasoner" in p
+    assert "api_chat" in p
+
+
+def test_set_rules_rejects_unknown_unit(env):
+    with pytest.raises(ValueError):
+        lifecycle.set_rules("nope", "x")
+    with pytest.raises(ValueError):
+        lifecycle.launch_prompt("nope")

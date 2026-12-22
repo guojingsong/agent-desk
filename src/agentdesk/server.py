@@ -355,6 +355,15 @@ def act_host_control(params: dict) -> dict:
                                   force=_bool(params, "force", False))
 
 
+def act_lifecycle_prompt(params: dict) -> dict:
+    return lifecycle.launch_prompt(str(_p(params, "id")))
+
+
+def act_lifecycle_set_rules(params: dict) -> dict:
+    return lifecycle.set_rules(str(_p(params, "id")), str(_p(params, "rules", "")),
+                               reset=_bool(params, "reset", False))
+
+
 ACTIONS = {
     "agent_save": act_agent_save,
     "agent_update": act_agent_update,
@@ -396,6 +405,8 @@ ACTIONS = {
     "lifecycle_stop": act_lifecycle_stop,
     "lifecycle_restart": act_lifecycle_restart,
     "lifecycle_verify": act_lifecycle_verify,
+    "lifecycle_prompt": act_lifecycle_prompt,
+    "lifecycle_set_rules": act_lifecycle_set_rules,
     "host_control": act_host_control,
 }
 

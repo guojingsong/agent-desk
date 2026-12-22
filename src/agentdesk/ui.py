@@ -477,6 +477,25 @@ _BODY = """
         <span class="hint" id="ops-msg"></span>
       </div>
     </div>
+    <div class="card" id="ops-rules-card"><h2>启动提示词与能力规则</h2>
+      <div class="hint" style="margin-bottom:10px">
+        每个受管单元一份<b>能力规则</b>（逐条写、可多行）；改完点「保存规则」，该单元的启动提示词随之更新。
+        点单元行的「复制提示词」或下方「复制该单元启动提示词」，把提示词整段粘贴到对应聊天即可启动：
+        提示词包含<b>管理路径</b>，路径下面紧跟<b>智能体名称</b>与<b>能力规则</b>，以及工作包 / 交付路径。
+        自定义规则存 <span class="mono">data/lifecycle.json</span>，「恢复默认」回到内置模板。
+      </div>
+      <div class="row">
+        <div><label>受管单元</label><select id="ops-rule-unit" onchange="opsLoadRules()"></select></div>
+        <div><label>规则状态</label><div><span class="pill" id="ops-rule-badge">—</span></div></div>
+      </div>
+      <div class="row"><div><label>能力规则（逐条，可多行）</label><textarea id="ops-rule-text" style="min-height:150px"></textarea></div></div>
+      <div class="dw-acts">
+        <button class="act" onclick="opsSaveRules()">保存规则</button>
+        <button class="act ghost" onclick="opsResetRules()">恢复默认</button>
+        <button class="act ghost" onclick="opsCopyPrompt(document.getElementById('ops-rule-unit').value)">复制该单元启动提示词</button>
+      </div>
+      <pre id="ops-rule-out" class="mono"></pre>
+    </div>
     <div class="card"><h2>DeepSeek API</h2>
       <div id="ops-api"></div>
       <div class="dw-acts" style="margin-top:8px">
@@ -1461,6 +1480,8 @@ function openWorkbench(id, focusTab){
          '<button class="act ghost" onclick="act(\'lifecycle_stop\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">停止</button>'+
          '<button class="act ghost" onclick="act(\'lifecycle_restart\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">重启</button>'+
          '<button class="act ghost" onclick="act(\'lifecycle_verify\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">验证</button>'+
+         '<button class="act ghost" onclick="opsCopyPrompt(\''+esc(lgUnit.id)+'\')">复制启动提示词</button>'+
+         '<button class="act ghost" onclick="closeWorkbench();go(\'ops\');opsEditRules(\''+esc(lgUnit.id)+'\')">能力规则</button>'+
          '</div><div class="hint" style="margin-top:6px">单元 '+esc(lgUnit.id)+' · 最近验证：'+
          (lgUnit.verify&&lgUnit.verify.ok===true?'通过':(lgUnit.verify&&lgUnit.verify.ok===false?'失败':'未验证'))+
          (lgUnit.verify&&lgUnit.verify.at?(' · '+esc(lgUnit.verify.at)):'')+'</div>')
@@ -1817,6 +1838,9 @@ function opsStateName(s){
 function renderOps(st){
   var lc=(st&&st.lifecycle)||{units:[],hosts:{},api:{},events:[],counts:{}};
   var units=lc.units||[], ubox=document.getElementById('ops-units');
+  opsFillRuleUnits();
+  var rsel=document.getElementById('ops-rule-unit');
+  if(rsel && rsel.value && rsel.value!==OPS_RULE_LOADED){ opsLoadRules(); }
   if(ubox){
     var cnt=lc.counts||{};
     var h='<div class="filters"><span class="pill ok">受管 '+esc(cnt.total!=null?cnt.total:units.length)+'</span>'+
@@ -1838,7 +1862,9 @@ function renderOps(st){
         '<td><button class="act" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_start\')">启动</button>'+
         '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_stop\')">停止</button>'+
         '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_restart\')">重启</button>'+
-        '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_verify\')">验证</button></td></tr>';
+        '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_verify\')">验证</button>'+
+        '<button class="act ghost" onclick="opsCopyPrompt(\''+esc(u.id)+'\')" title="复制启动提示词，整段粘贴到对应聊天即可启动">复制提示词</button>'+
+        '<button class="act ghost" onclick="opsEditRules(\''+esc(u.id)+'\')">能力规则</button></td></tr>';
     });
     h+='</table>';
     ubox.innerHTML=h;
@@ -1882,6 +1908,67 @@ function renderOps(st){
           '<td class="hint">'+esc(e.detail||'')+'</td></tr>';
       }).join('')+'</table>') : '<div class="hint">还没有管控事件。</div>';
   }
+}
+// ── 启动提示词与能力规则（写进提示词，画面可设）─────────────
+var OPS_RULE_LOADED=null;
+function opsFillRuleUnits(){
+  var sel=document.getElementById('ops-rule-unit'); if(!sel) return;
+  var units=((ST&&ST.lifecycle&&ST.lifecycle.units)||[]);
+  var cur=sel.value;
+  sel.innerHTML=units.map(function(u){
+    return '<option value="'+esc(u.id)+'">'+esc(u.name)+'（'+esc(u.id)+'）</option>';
+  }).join('');
+  if(cur && units.some(function(u){return u.id===cur;})) sel.value=cur;
+}
+function opsLoadRules(){
+  opsFillRuleUnits();
+  var sel=document.getElementById('ops-rule-unit'); if(!sel) return;
+  var id=sel.value;
+  var units=((ST&&ST.lifecycle&&ST.lifecycle.units)||[]);
+  var u=units.filter(function(x){return x.id===id;})[0]||null;
+  var ta=document.getElementById('ops-rule-text'), badge=document.getElementById('ops-rule-badge');
+  if(ta) ta.value=u?(u.rules||''):'';
+  if(badge){
+    badge.textContent=u?(u.rules_custom?'自定义（已保存）':'默认模板'):'—';
+    badge.className='pill'+(u&&u.rules_custom?' warn':'');
+  }
+  var out=document.getElementById('ops-rule-out'); if(out) out.textContent='';
+  OPS_RULE_LOADED=id;
+}
+function opsEditRules(id){
+  var sel=document.getElementById('ops-rule-unit');
+  if(sel){ opsFillRuleUnits(); sel.value=id; }
+  opsLoadRules();
+  var card=document.getElementById('ops-rules-card');
+  if(card&&card.scrollIntoView) card.scrollIntoView({behavior:'smooth',block:'start'});
+  var ta=document.getElementById('ops-rule-text'); if(ta) ta.focus();
+}
+function opsSaveRules(){
+  var sel=document.getElementById('ops-rule-unit'); if(!sel) return;
+  var id=sel.value, text=document.getElementById('ops-rule-text').value;
+  var out=document.getElementById('ops-rule-out'); if(out) out.textContent='保存中…';
+  post('lifecycle_set_rules',{id:id,rules:text}).then(function(j){
+    var ok=j&&j.ok===true;
+    if(out) out.textContent=JSON.stringify(j,null,2);
+    toast(ok?('能力规则已保存（'+(j.custom?'自定义':'默认模板')+'）'):('保存失败：'+((j&&j.why)||'')), ok?'ok':'bad');
+    return refresh().then(function(){ OPS_RULE_LOADED=null; opsLoadRules(); });
+  });
+}
+function opsResetRules(){
+  var sel=document.getElementById('ops-rule-unit'); if(!sel) return;
+  var id=sel.value;
+  post('lifecycle_set_rules',{id:id,reset:true}).then(function(j){
+    var ok=j&&j.ok===true;
+    var out=document.getElementById('ops-rule-out'); if(out) out.textContent=JSON.stringify(j,null,2);
+    toast(ok?'已恢复默认能力规则':('恢复失败：'+((j&&j.why)||'')), ok?'ok':'bad');
+    return refresh().then(function(){ OPS_RULE_LOADED=null; opsLoadRules(); });
+  });
+}
+function opsCopyPrompt(id){
+  var units=((ST&&ST.lifecycle&&ST.lifecycle.units)||[]);
+  var u=units.filter(function(x){return x.id===id;})[0]||null;
+  if(!u||!u.prompt){ toast('没有 '+id+' 的启动提示词：先刷新','bad'); return; }
+  copyText(u.prompt, u.name+' 启动提示词');
 }
 function opsAct(id, name){
   var msg=document.getElementById('ops-msg');

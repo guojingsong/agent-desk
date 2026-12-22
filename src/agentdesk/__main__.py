@@ -301,6 +301,10 @@ def main(argv: list = None) -> int:
                     help="验证受管单元：给单元 id，留空/给 all = 全部（含 DeepSeek API 真调用）")
     ap.add_argument("--host-control", metavar="VENDOR:ACTION[:force]",
                     help="本机宿主客户端进程控制：mavis:start / mavis:stop:force / workbuddy:start")
+    ap.add_argument("--prompt", nargs="?", const="all", metavar="ID",
+                    help="打印启动提示词（管理路径 + 智能体名称 + 能力规则；给单元 id，留空/all = 全部）")
+    ap.add_argument("--set-rules", nargs=2, metavar=("ID", "TEXT"),
+                    help="设置单元能力规则（TEXT 为 :default 时恢复默认模板）")
     ap.add_argument("--serve", action="store_true", help="启动管理台")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8791)
@@ -455,6 +459,25 @@ def main(argv: list = None) -> int:
             return 2
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out.get("ok") else 1
+    if a.prompt is not None:
+        want = str(a.prompt or "all").strip()
+        ids = ([u["id"] for u in lifecycle.UNITS] if want == "all"
+               else [lifecycle.find_unit(want)["id"]])
+        for i, uid in enumerate(ids):
+            if i:
+                print()
+            print(lifecycle.launch_prompt(uid)["prompt"])
+        return 0
+    if a.set_rules:
+        uid, text = a.set_rules
+        try:
+            out = lifecycle.set_rules(
+                uid, text, reset=str(text).strip().lower() in (":default", ":reset"))
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "why": str(exc)}, ensure_ascii=False, indent=2))
+            return 2
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
     if a.serve:
         from . import server
         # --lan 只认显式 --token：自动生成的令牌没人知道，等于网段内谁都能写。

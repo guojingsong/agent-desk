@@ -535,6 +535,147 @@ def verify(unit_id: str = "all") -> dict:
             "passed": sum(1 for r in results if r["ok"]), "items": results}
 
 
+# ── 启动提示词与能力规则（管控页可设置）────────────────────
+
+#: 通道未登记 dir 时的管理路径兜底（与 _runtime/dispatch/README.md 对齐）
+DISPATCH_FALLBACK = "L:/githubworkspace/云匠矩阵-V2.0/_runtime/dispatch"
+
+
+def _winpath(p) -> str:
+    """展示给人看的 Windows 路径（正斜杠转反斜杠，去尾部斜杠）。"""
+    s = str(p or "").strip().replace("/", "\\")
+    return s.rstrip("\\")
+
+
+def _unit_mgmt_dir(u: dict) -> str:
+    """单元的管理路径：槽位取通道登记 dir（腾讯云无 L 盘，走远端 w3 目录）；API 走 AgentDesk 工程根。"""
+    if u["kind"] == "api":
+        return _winpath(paths.root().resolve())
+    if u["host"] == "tccloud":
+        return _winpath(TC_DIR)
+    ch = registry.get_channel(_unit_targets(u)[0])
+    return _winpath(ch.get("dir") or DISPATCH_FALLBACK)
+
+
+def default_rules(u: dict) -> str:
+    """默认能力规则（按单元职责与机器）；可在管控页改，自定义规则存 data/lifecycle.json 的 rules。"""
+    pkg = u.get("package") or u.get("batch") or ""
+    if u["kind"] == "api":
+        return "\n".join([
+            "1. 凭证只从环境或本机文件读取；不把密钥/令牌写进对话、文件或画面。",
+            "2. api-chat 用 deepseek-chat；api-reasoner 用 deepseek-reasoner；均由 AgentDesk 留痕。",
+            "3. 回答先结论后证据；调用失败原样回报，不伪造成功；不代 owner 决策。",
+            "4. 单元停止（paused）时 api_chat 会被拒绝：先在管控页「启动」。",
+        ])
+    if u["host"] == "tccloud":
+        return "\n".join([
+            "1. 腾讯云看不到 L 盘：材料在 C:\\rhgc\\w3\\inbox\\（主控投放），结论写 C:\\rhgc\\w3\\outbox\\。",
+            "2. 只读复核：按快照独立复跑测试、核对 file:line 与证据；不改 inbox、不执行未审脚本。",
+            "3. 结论三档（通过 / 有条件通过 / 退回），附复跑命令与输出；探测不到写「未探测」。",
+            "4. 不把任何密钥/令牌写进交付物；不代 owner 决策；不自行 git 提交。",
+        ])
+    if u["id"] == "workbuddy-1":
+        return "\n".join([
+            "1. 主控：派工 / 验收 / 唯一提交人；批次材料看管理路径下 README.md 与 RESOURCES.md。",
+            "2. 验收按「写范围 / 可复跑 / 判据闭环 / 整洁」四项，结论三档；不达标退回。",
+            "3. 只有主控可提交三仓、改卡状态与登记 catalog；完成后写入消息箱 outbox。",
+            "4. 不代 owner 决策（OD-01~OD-12 留白）；不虚报验证、不虚构证据。",
+        ])
+    if u["id"] == "workbuddy-2":
+        return "\n".join([
+            "1. 先读管理路径下 README.md 与本槽位工作包 WB2.md；开工先在交付目录写 STARTED。",
+            "2. 独立验收：不信自述，只看写范围核验 / 独立复跑 / 判据闭环；只读，只写自己的交付目录。",
+            "3. 结论三档（通过 / 有条件通过 / 退回），附复跑命令与结果；证据不符直接退回。",
+            "4. 交付 report.md / evidence.json / DONE；不自行 git 提交；不代 owner 决策。",
+        ])
+    if u["vendor"] == "mavis" and u.get("batch") in ("M4", "M5", "M6"):
+        return "\n".join([
+            "1. 先读管理路径下 README.md 与本槽位工作包 %s.md；开工先在交付目录写 STARTED。" % pkg,
+            "2. 只读核验：不改产品代码、模式卡与共享文件；只写自己的交付目录。",
+            "3. 每条结论带 file:line 或复跑命令与输出；探测不到写「未探测」，不虚构、不谎报。",
+            "4. 交付 report.md / evidence.json / DONE；不自行 git 提交（主控唯一提交）。",
+            "5. 不代 owner 决策（OD-01~OD-12 留白）；新卡只出草稿、不带编号；被卡住写 BLOCKED.md。",
+        ])
+    # 实现类槽位 M1~M3（兜底）
+    return "\n".join([
+        "1. 先读管理路径下 README.md 与本槽位工作包 %s.md；开工先在交付目录写 STARTED。" % pkg,
+        "2. 只改工作包「独占写范围」内路径；共享文件（catalog、02、既有卡、taxonomy、atlas）只读。",
+        "3. 判据逐条有实现位置与测试；测试按约定剥离环境变量、用独立临时目录；不虚构数据。",
+        "4. 交付 report.md / evidence.json / DONE；不自行 git 提交（主控唯一提交）。",
+        "5. 不占 P 编号、不越权改其它模块；被卡住写 BLOCKED.md；不代 owner 决策。",
+    ])
+
+
+def _rules_for(u: dict, d: dict) -> tuple:
+    """返回 (规则文本, 是否自定义)。"""
+    custom = (d.get("rules") or {}).get(u["id"])
+    if isinstance(custom, str) and custom.strip():
+        return custom.strip(), True
+    return default_rules(u), False
+
+
+def set_rules(unit_id: str, text: str, reset: bool = False) -> dict:
+    """设置受管单元的能力规则（写进启动提示词）。reset=True 或空文本 = 恢复默认模板。"""
+    u = find_unit(unit_id)
+    d = _load()
+    if not isinstance(d.get("rules"), dict):
+        d["rules"] = {}
+    t = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if reset or not t:
+        d["rules"].pop(u["id"], None)
+        note = "能力规则已恢复默认"
+    else:
+        d["rules"][u["id"]] = t[:4000]
+        note = "能力规则已保存（%d 字）" % len(t[:4000])
+    _record(d, u["id"], "set_rules", True, note)
+    _save(d)
+    rules, custom = _rules_for(u, d)
+    return {"ok": True, "unit": u["id"], "rules": rules, "custom": custom, "note": note}
+
+
+def _prompt_for(u: dict, rules: str) -> str:
+    """拼启动提示词：管理路径 →（路径下面）智能体名称、能力规则 → 工作包 / 交付路径。"""
+    targets = _unit_targets(u)
+    mgmt = _unit_mgmt_dir(u)
+    lines = ["【启动提示词 · %s（%s）】" % (u["name"], u["id"]),
+             "管理路径：%s" % mgmt,
+             "  ├─ 智能体名称：%s（%s）" % (u["name"], " / ".join(targets)),
+             "  └─ 能力规则："]
+    for r in rules.split("\n"):
+        if r.strip():
+            lines.append("       " + r.strip())
+    if u["kind"] == "api":
+        lines.append("通道：api-chat → deepseek-chat；api-reasoner → deepseek-reasoner")
+        lines.append("启动：管控页「启动」或 python -m agentdesk --start deepseek-api；停止后 api_chat 会被拒绝。")
+    elif u["host"] == "tccloud":
+        lines.append("工作包：%s（由主控经 scp 投放；先看 inbox 里的工作包与材料）" % _winpath(TC_DIR + "/inbox/WB3.md"))
+        lines.append("交付目录：%s\\outbox\\（主控拉回落 _runtime\\deliveries\\W3\\）" % _winpath(TC_DIR))
+        lines.append("开工：先在 outbox 写 W3-READY.md，复核结论写 W3-accept-<批次>.md。")
+    else:
+        ch = registry.get_channel(targets[0])
+        disp = ch.get("dir") or DISPATCH_FALLBACK
+        pkg = u.get("package") or ""
+        lines.append("工作包：%s" % _winpath("%s/%s.md" % (str(disp).rstrip("/"), pkg)))
+        dv = u.get("delivery", u.get("batch") or "")
+        if dv == "":
+            lines.append("交付：产出直接落主干（主控唯一提交），无独立交付目录。")
+        else:
+            ddir = Path(str(disp)).parent / "deliveries" / dv
+            lines.append("交付目录：%s\\" % _winpath(ddir))
+        lines.append("开工：先读管理路径下 README.md 与本槽位工作包，再写交付目录的 STARTED；完成后写 report.md / evidence.json / DONE。")
+    lines.append("说明：能力规则由 AgentDesk 管控页维护（http://127.0.0.1:8791/?tab=ops）；把本段完整发给对应聊天即可启动。")
+    return "\n".join(lines)
+
+
+def launch_prompt(unit_id: str) -> dict:
+    """某受管单元的启动提示词（含管理路径、智能体名称、能力规则）。"""
+    u = find_unit(unit_id)
+    d = _load()
+    rules, custom = _rules_for(u, d)
+    return {"ok": True, "unit": u["id"], "name": u["name"], "rules": rules,
+            "custom": custom, "prompt": _prompt_for(u, rules)}
+
+
 # ── 投影 ──────────────────────────────────────────────────
 
 def summary(probe: bool = True) -> dict:
@@ -559,6 +700,7 @@ def summary(probe: bool = True) -> dict:
                       ("stopped" if s in ("paused", "offline") else "unknown")))
         ch = chans.get(members[0]) or {}
         v = vs.get(u["id"]) or {}
+        rules, rules_custom = _rules_for(u, d)
         units.append({
             "id": u["id"], "name": u["name"], "kind": u["kind"], "vendor": u["vendor"],
             "host": u["host"], "host_name": HOSTS.get(u["host"], {}).get("name", u["host"]),
@@ -569,6 +711,8 @@ def summary(probe: bool = True) -> dict:
                         "dir": ch.get("dir") or ""},
             "verify": {"ok": v.get("ok"), "at": v.get("at", ""),
                        "summary": v.get("summary", ""), "checks": v.get("checks") or []},
+            "rules": rules, "rules_custom": rules_custom,
+            "prompt": _prompt_for(u, rules),
         })
     api = api_channel.status()
     api.pop("key_mask", None)
