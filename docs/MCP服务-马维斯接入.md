@@ -110,3 +110,21 @@ $env:AGENTDESK_ROOT = "L:\githubworkspace\rhgc-projects\agent-desk"
   无 force 返回 `isError` 并提示 force → 未知方法 `-32601`。
 - 守卫实测：`lifecycle_stop mavis-1` 后名册 `paused`；`lifecycle_set_rules` 后提示词同步；
   `reset` 回默认；`lifecycle_start` 回 `active`。
+
+## 8. .sh 启动脚本（Git Bash，可直跑）
+
+工程根已有 `agentdesk-mcp.sh`，封装了环境变量与 Python 路径，可在 Git Bash 直接运行：
+
+```bash
+cd /l/githubworkspace/rhgc-projects/agent-desk
+bash agentdesk-mcp.sh config   # 打印马维斯「自定义配置 MCP」要粘贴的 JSON（command=Git Bash，args=本脚本）
+bash agentdesk-mcp.sh test     # 自测 initialize / tools/list(8) / lifecycle_list(10 单元)
+bash agentdesk-mcp.sh list     # 打印 10 个受管单元当前状态
+bash agentdesk-mcp.sh          # 前台启动 MCP stdio 服务（马维斯等客户端会以子进程方式调用它）
+```
+
+- 组件：`command` 用 `C:\Program Files\Git\bin\bash.exe`，`args` 指向本脚本绝对路径，
+  `env` 只需 `AGENTDESK_ROOT` 与 `PYTHONIOENCODING`（脚本自行设置 `PYTHONPATH`）。
+- Python 可用环境变量 `AGENTDESK_PYTHON` 覆盖，默认指向本机 Python 3.12。
+- 脚本必须保持 LF 换行；如从 Windows 编辑器改过导致报 `$'\r': command not found`，用
+  `sed -i 's/\r$//' agentdesk-mcp.sh` 复原。
