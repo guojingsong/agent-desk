@@ -20,7 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import api_channel, paths, registry, state, ui, web_channel
+from . import api_channel, lifecycle, paths, registry, state, ui, web_channel
 from . import cdp
 
 
@@ -292,6 +292,15 @@ def main(argv: list = None) -> int:
     ap.add_argument("--chat-id", default="", help="配合 --bind：网页会话 id 或完整 URL")
     ap.add_argument("--url", default="", help="配合 --bind：会话 URL，留空则由 chat_id 推出")
     ap.add_argument("--title", default="", help="配合 --bind：会话标题")
+    ap.add_argument("--lifecycle", action="store_true",
+                    help="受管单元（六个马维斯 + 三个 WorkBuddy + DeepSeek API）状态一览")
+    ap.add_argument("--start", metavar="ID", help="启动受管单元：--start mavis-1 / deepseek-api")
+    ap.add_argument("--stop", metavar="ID", help="停止受管单元（槽位置暂停；API 成员置 paused）")
+    ap.add_argument("--restart", metavar="ID", help="重启受管单元：stop → start")
+    ap.add_argument("--verify", nargs="?", const="all", metavar="ID",
+                    help="验证受管单元：给单元 id，留空/给 all = 全部（含 DeepSeek API 真调用）")
+    ap.add_argument("--host-control", metavar="VENDOR:ACTION[:force]",
+                    help="本机宿主客户端进程控制：mavis:start / mavis:stop:force / workbuddy:start")
     ap.add_argument("--serve", action="store_true", help="启动管理台")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8791)
@@ -414,6 +423,38 @@ def main(argv: list = None) -> int:
             print("无法加载纳管脚本 tools/enroll_agents.py：%s" % exc)
             return 2
         return enroll_agents.main(["--dry"] if a.dry else [])
+    if a.lifecycle:
+        out = lifecycle.summary(probe=True)
+        print("%-12s %-9s %-22s %-8s %s" % ("单元", "状态", "宿主", "批次", "最近验证"))
+        for u in out["units"]:
+            print(lifecycle.render_line(u))
+        print(json.dumps(out["counts"], ensure_ascii=False))
+        return 0
+    if a.start:
+        print(json.dumps(lifecycle.start(a.start), ensure_ascii=False, indent=2))
+        return 0
+    if a.stop:
+        print(json.dumps(lifecycle.stop(a.stop), ensure_ascii=False, indent=2))
+        return 0
+    if a.restart:
+        print(json.dumps(lifecycle.restart(a.restart), ensure_ascii=False, indent=2))
+        return 0
+    if a.verify is not None:
+        out = lifecycle.verify(a.verify or "all")
+        for it in out["items"]:
+            print("[%s] %-12s %s" % ("通过" if it["ok"] else "失败", it["id"], it["summary"]))
+        print("验证 %d/%d 通过" % (out["passed"], out["total"]))
+        return 0 if out["ok"] else 1
+    if a.host_control:
+        parts = [x.strip() for x in str(a.host_control).split(":")]
+        try:
+            out = lifecycle.host_control(parts[0], parts[1] if len(parts) > 1 else "",
+                                         force="force" in parts[2:])
+        except (ValueError, IndexError) as exc:
+            print(json.dumps({"ok": False, "why": str(exc)}, ensure_ascii=False, indent=2))
+            return 2
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
     if a.serve:
         from . import server
         # --lan 只认显式 --token：自动生成的令牌没人知道，等于网段内谁都能写。

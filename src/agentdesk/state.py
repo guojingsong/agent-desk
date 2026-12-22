@@ -14,10 +14,10 @@ import os
 import time
 from pathlib import Path
 
-from . import (api_channel, catalog, cdp, evidence, governance, parsers, paths,
-               patterns, registry, settings, web_channel)
+from . import (api_channel, catalog, cdp, evidence, governance, lifecycle, parsers,
+               paths, patterns, registry, settings, web_channel)
 
-TABS = ("ov", "ag", "ch", "ps", "gv", "bt", "ar", "tr")
+TABS = ("ov", "ag", "ch", "ops", "ps", "gv", "bt", "ar", "tr")
 
 
 def _scan(d: Path, limit: int = 40) -> list:
@@ -164,6 +164,7 @@ def build(tab: str = "", agent_id: str = "", probe: bool = True,
         "governance": governance.summary(),
         "many": web_channel.send_many_status(),
         "api": api,
+        "lifecycle": lifecycle.summary(probe=probe),
         "browser": browser_state(probe),
         "writable": bool(writable),
         "counts": {

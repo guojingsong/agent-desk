@@ -25,13 +25,14 @@ import json
 
 from . import paths, registry
 
-KINDS = ("preflight", "send", "pull", "parser", "manual")
+KINDS = ("preflight", "send", "pull", "parser", "manual", "verify")
 KIND_LABELS = {
     "preflight": "只读预检",
     "send": "真发",
     "pull": "收件",
     "parser": "解析探测",
     "manual": "人工登记",
+    "verify": "运行验证",
 }
 
 #: 三态 + none（还没有任何证据）+ stale（有验证，但解析配置改过，需复验）

@@ -179,6 +179,10 @@ def chat(agent_id: str, text: str, wait: float = 120) -> dict:
     ch = registry.get_channel(agent_id)
     if ch.get("mode") != "api-real":
         raise ValueError("执行体 %s 当前不在 API 通道：先 api_activate" % agent_id)
+    agent = registry.get_agent(agent_id)
+    if str(agent.get("status") or "active") in ("paused", "offline"):
+        raise ValueError("执行体 %s 已停止（status=%s）：先在管控页启动"
+                         % (agent_id, agent.get("status")))
     t0 = time.time()
     hist = hist_load(agent_id)
     msgs = ([{"role": "system", "content": system_prompt(agent_id, ch)}]

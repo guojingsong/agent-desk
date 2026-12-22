@@ -21,8 +21,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agentdesk import (api_channel, catalog, evidence, parsers, paths, patterns,  # noqa: E402
-                      registry, state, ui, web_channel)
+from agentdesk import (api_channel, catalog, evidence, lifecycle, parsers, paths,  # noqa: E402
+                      patterns, registry, state, ui, web_channel)
 from agentdesk import server as srv  # noqa: E402
 
 
@@ -1086,6 +1086,12 @@ def test_every_action_reachable_offline(env, monkeypatch):
         ("api_restore", {"id": "dev-1"}),
         ("web_unbind", {"id": "dev-1"}),
         ("web_activate", {"id": "dev-1", "dry": True, "wait": 0}),
+        ("lifecycle_list", {}),
+        ("lifecycle_start", {"id": "mavis-1"}),
+        ("lifecycle_stop", {"id": "mavis-1"}),
+        ("lifecycle_restart", {"id": "mavis-1"}),
+        ("lifecycle_verify", {"id": "mavis-1"}),
+        ("host_control", {"vendor": "nope", "action": "start"}),
     ]
     assert {n for n, _ in steps} == set(srv.ACTIONS), "ACTIONS 表增减后必须同步本用例"
 
@@ -1678,3 +1684,121 @@ def test_unknown_channel_mode_still_renders_as_unbound_label(env):
     st = state.build(probe=False)
     row = next(c for c in st["channels"] if c["id"] == "mavis-1")
     assert row["bound"] is True and row["mode"] == "web-real"  # bind() 的默认值
+
+
+# ── 生命周期管理（2026-12-23）：九个槽位 + DeepSeek API ────────────
+
+def _mk_slot(tmp_path, aid, vendor="mavis", status="active"):
+    registry.save_agent({"id": aid, "name": "槽位 " + aid, "role_key": "dev",
+                         "kind": "external", "vendor": vendor, "status": status})
+    disp = tmp_path / "_runtime" / "dispatch"
+    disp.mkdir(parents=True, exist_ok=True)
+    (disp / "M1.md").write_text("# M1\n", encoding="utf-8")
+    (tmp_path / "_runtime" / "deliveries" / "M1").mkdir(parents=True, exist_ok=True)
+    registry.bind(aid, chat_id="runtime/dispatch", mode="dir-real", site=vendor,
+                  dir=str(disp), title="槽位")
+    return disp
+
+
+def test_lifecycle_units_cover_nine_plus_api():
+    ids = [u["id"] for u in lifecycle.UNITS]
+    assert ids == ["mavis-1", "mavis-2", "mavis-3", "mavis-4", "mavis-5", "mavis-6",
+                   "workbuddy-1", "workbuddy-2", "workbuddy-3", "deepseek-api"]
+    assert len(ids) == len(set(ids)) == 10
+    api = lifecycle.find_unit("api-chat")
+    assert api["id"] == "deepseek-api" and api["members"] == ["api-chat", "api-reasoner"]
+
+
+def test_lifecycle_start_stop_slot_and_host_note(env, tmp_path, monkeypatch):
+    _mk_slot(tmp_path, "mavis-1")
+    monkeypatch.setattr(lifecycle, "host_status", lambda probe=True: {
+        "local": {"apps": {"mavis": {"label": "马维斯客户端", "running": True}}},
+        "cloudpc": {}, "tccloud": {}})
+    out = lifecycle.start("mavis-1")
+    assert out["ok"] and out["state"] == "running"
+    assert registry.get_agent("mavis-1")["status"] == "active"
+    out2 = lifecycle.stop("mavis-1")
+    assert out2["state"] == "stopped"
+    assert registry.get_agent("mavis-1")["status"] == "paused"
+    out3 = lifecycle.restart("mavis-1")
+    assert out3["action"] == "restart" and registry.get_agent("mavis-1")["status"] == "active"
+
+
+def test_lifecycle_api_unit_gates_chat(env, monkeypatch):
+    """停止 deepseek-api 后 api_channel.chat 必须拒绝；启动后可对话（call 打桩，不联网）。"""
+    registry.save_agent({"id": "api-chat", "name": "API 通用", "role_key": "dev",
+                         "kind": "api", "vendor": "deepseek", "model": "deepseek-chat"})
+    registry.save_agent({"id": "api-reasoner", "name": "API 推理", "role_key": "arch",
+                         "kind": "api", "vendor": "deepseek", "model": "deepseek-reasoner"})
+    registry.bind("api-chat", chat_id="api-x", mode="api-real", site="api")
+    monkeypatch.setattr(api_channel, "api_key", lambda: "sk-testkey1234567890")
+    monkeypatch.setattr(api_channel, "call", lambda *a, **k: ("桩回复", {"total_tokens": 3}))
+    lifecycle.stop("deepseek-api")
+    with pytest.raises(ValueError, match="已停止"):
+        api_channel.chat("api-chat", "hi")
+    lifecycle.start("deepseek-api")
+    got = api_channel.chat("api-chat", "hi")
+    assert got["ok"] and got["reply"] == "桩回复"
+
+
+def test_lifecycle_verify_slot_writes_evidence_and_state(env, tmp_path, monkeypatch):
+    _mk_slot(tmp_path, "mavis-1")
+    monkeypatch.setattr(lifecycle, "host_status", lambda probe=True: {
+        "local": {"apps": {"mavis": {"label": "马维斯客户端", "running": True}}},
+        "cloudpc": {}, "tccloud": {}})
+    out = lifecycle.verify("mavis-1")
+    assert out["ok"] is True and out["passed"] == 1
+    names = [c["name"] for c in out["items"][0]["checks"]]
+    assert names == ["名册", "通道", "派工目录", "工作包", "交付目录", "宿主客户端"]
+    rows = evidence.list_for("mavis-1")
+    assert rows and rows[-1]["kind"] == "verify" and rows[-1]["ok"] is True
+    st = state.build(probe=False)
+    unit = next(u for u in st["lifecycle"]["units"] if u["id"] == "mavis-1")
+    assert unit["state"] == "running" and unit["verify"]["ok"] is True
+
+
+def test_lifecycle_verify_negative_when_host_down(env, tmp_path, monkeypatch):
+    """负向对照：宿主客户端没运行 → 验证失败，不能假绿。"""
+    _mk_slot(tmp_path, "mavis-1")
+    monkeypatch.setattr(lifecycle, "host_status", lambda probe=True: {
+        "local": {"apps": {"mavis": {"label": "马维斯客户端", "running": False}}},
+        "cloudpc": {}, "tccloud": {}})
+    out = lifecycle.verify("mavis-1")
+    assert out["ok"] is False
+    host_ck = next(c for c in out["items"][0]["checks"] if c["name"] == "宿主客户端")
+    assert host_ck["ok"] is False
+    assert evidence.summary("mavis-1")["state"] == "rejected"
+
+
+def test_lifecycle_api_verify_with_stub(env, monkeypatch):
+    registry.save_agent({"id": "api-chat", "name": "API 通用", "role_key": "dev",
+                         "kind": "api", "vendor": "deepseek", "model": "deepseek-chat"})
+    monkeypatch.setattr(api_channel, "api_key", lambda: "sk-testkey1234567890")
+    monkeypatch.setattr(api_channel, "key_source", lambda: "env")
+    monkeypatch.setattr(api_channel, "call", lambda *a, **k: ("OK", {"total_tokens": 5}))
+    out = lifecycle.verify("deepseek-api")
+    assert out["ok"] is True
+    names = [c["name"] for c in out["items"][0]["checks"]]
+    assert names == ["密钥", "deepseek-chat", "deepseek-reasoner"]
+
+
+def test_lifecycle_host_stop_requires_force(env, monkeypatch):
+    monkeypatch.setattr(lifecycle, "host_status", lambda probe=True: {
+        "local": {"apps": {
+            "mavis": {"label": "马维斯客户端", "running": True},
+            "workbuddy": {"label": "WorkBuddy 客户端", "running": True}}},
+        "cloudpc": {}, "tccloud": {}})
+    with pytest.raises(ValueError, match="force"):
+        lifecycle.host_control("mavis", "stop")
+    with pytest.raises(ValueError, match="force"):
+        lifecycle.host_control("workbuddy", "stop")
+
+
+def test_agent_update_preserves_notes(env):
+    """更新名册字段不能把正文笔记冲掉（改状态前踩过的坑）。"""
+    p = paths.agents_dir() / "dev-1.md"
+    p.write_text(p.read_text(encoding="utf-8") + "- 重要笔记：派工走 M1.md\n",
+                 encoding="utf-8")
+    registry.update_agent("dev-1", status="paused")
+    txt = p.read_text(encoding="utf-8")
+    assert "重要笔记：派工走 M1.md" in txt and "status: paused" in txt

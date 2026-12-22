@@ -302,6 +302,7 @@ _BODY = """
     <button id="tb-ov" onclick="go('ov')"><span class="ic">◧</span>概览<span class="nb" id="nb-ov"></span></button>
     <button id="tb-ag" onclick="go('ag')"><span class="ic">☰</span>名册<span class="nb" id="nb-ag"></span></button>
     <button id="tb-ch" onclick="go('ch')"><span class="ic">⇄</span>通道<span class="nb" id="nb-ch"></span></button>
+    <button id="tb-ops" onclick="go('ops')"><span class="ic">⚙</span>管控</button>
     <button id="tb-ps" onclick="go('ps')"><span class="ic">⌕</span>解析</button>
     <button id="tb-gv" onclick="go('gv')"><span class="ic">⚖</span>治理</button>
     <button id="tb-bt" onclick="go('bt')"><span class="ic">⊞</span>批量</button>
@@ -463,6 +464,35 @@ _BODY = """
     </div>
   </section>
 
+  <section id="ops" class="sec">
+    <div class="card"><h2>受管单元（六个马维斯 + 三个 WorkBuddy + DeepSeek API）</h2>
+      <div class="hint" style="margin-bottom:10px">
+        启动 = 槽位置为在岗（本机宿主客户端没开时尝试拉起）；停止 = 槽位置为暂停（不杀客户端进程）；
+        重启 = 停止后启动；验证 = 逐项核对 名册 / 通道 / 派工目录 / 工作包 / 交付目录 / 宿主客户端，
+        并追加一条证据。启停真值是名册状态，验证缓存与事件落 <span class="mono">data/lifecycle.json</span>。
+      </div>
+      <div id="ops-units"></div>
+      <div style="margin-top:10px">
+        <button class="act" onclick="opsVerifyAll()">全部验证</button>
+        <span class="hint" id="ops-msg"></span>
+      </div>
+    </div>
+    <div class="card"><h2>DeepSeek API</h2>
+      <div id="ops-api"></div>
+      <div class="dw-acts" style="margin-top:8px">
+        <button class="act" onclick="apiVerify()">验证 API（真实调用）</button>
+        <button class="act ghost" onclick="opsAct('deepseek-api','lifecycle_start')">启动</button>
+        <button class="act ghost" onclick="opsAct('deepseek-api','lifecycle_stop')">停止</button>
+      </div>
+      <pre id="ops-api-out" class="mono"></pre>
+    </div>
+    <div class="card"><h2>宿主客户端进程（按机器）</h2>
+      <div id="ops-hosts"></div>
+      <pre id="ops-host-out" class="mono"></pre>
+    </div>
+    <div class="card"><h2>最近管控事件</h2><div id="ops-events"></div></div>
+  </section>
+
   <section id="ps" class="sec">
     <div class="card"><h2>站点解析方式（选择器）</h2>
       <div class="hint" style="margin-bottom:8px">
@@ -596,6 +626,7 @@ var PAGE_META = {
   ov:['概览','异常优先：先看待处理，再看全貌'],
   ag:['名册','类型 / 状态 / 能力 / 分身，一眼可筛可排'],
   ch:['通道','网页版与 API 通道；激活会真的往网页发消息'],
+  ops:['管控','九个槽位 + DeepSeek API：启动 / 停止 / 重启 / 验证，画面直接点'],
   ps:['解析','站点选择器（只存差异），探测只读不点击'],
   gv:['治理','项目阶段与评审票只读投影，不建票、不签收'],
   bt:['批量','最多 5 个执行体、3 并发；先预检再发'],
@@ -681,7 +712,7 @@ function cycleDensity(){
 function cmdkItems(q){
   q=(q||'').trim().toLowerCase();
   var st=ST||{}, out=[];
-  var pages=[['ov','概览'],['ag','名册'],['ch','通道'],['ps','解析'],
+  var pages=[['ov','概览'],['ag','名册'],['ch','通道'],['ops','管控'],['ps','解析'],
              ['gv','治理'],['bt','批量'],['ar','产物'],['tr','痕迹']];
   pages.forEach(function(p){
     if(!q || p[1].indexOf(q)>=0)
@@ -874,6 +905,8 @@ function render(st){
   renderRoster();
   // 项目治理（只读投影）
   renderGovernance(st);
+  // 管控（九个槽位 + DeepSeek API 的启停与验证）
+  renderOps(st);
   // 侧栏徽标：导航本身就带信息量
   updateNav(st);
 }
@@ -1357,6 +1390,8 @@ function openWorkbench(id, focusTab){
   var ev=a.evidence||{};
   var kindMap={web:'网页',api:'API',hybrid:'组合（web+api）',external:'外部'};
   var stMap={active:'在岗',standby:'待命',paused:'暂停',offline:'离线'};
+  var lgUnit=((st.lifecycle||{}).units||[]).filter(function(u){
+    return u.id===id || (u.members||[]).indexOf(id)>=0;})[0]||null;
   document.getElementById('dw-title').innerHTML=esc(a.name||id)+' <span class="hint mono">'+esc(id)+'</span>';
 
   var h='';
@@ -1374,7 +1409,9 @@ function openWorkbench(id, focusTab){
     '<div class="k">类型 / 角色</div><div>'+esc(kindMap[a.kind]||a.kind||'网页')+' · '+
       esc(role.name||a.role_key||'—')+(a.instance_of?'（分身 of '+esc(a.instance_of)+'）':'')+'</div>'+
     '<div class="k">状态</div><div><span class="pill '+(a.status==='active'?'ok':'warn')+'">'+
-      esc(stMap[a.status]||a.status||'active')+'</span></div>'+
+      esc(stMap[a.status]||a.status||'active')+'</span>'+
+      (lgUnit?(' <span class="pill '+(lgUnit.state==='running'?'ok':(lgUnit.state==='stopped'?'bad':'warn'))+'">管控：'+
+        esc(opsStateName(lgUnit.state))+'</span>'):'')+'</div>'+
     '<div class="k">模型</div><div class="mono">'+esc(a.model||ch.model||'—')+'</div>'+
     '<div class="k">特别功能</div><div>'+esc((a.functions||[]).join('、')||'—')+'</div>'+
     '</div></div>';
@@ -1417,6 +1454,18 @@ function openWorkbench(id, focusTab){
 
   // ── 操作 ──
   h+='<div class="dw-pane" id="dwp-act">';
+  h+='<div class="dw-sec"><h3>生命周期（受管单元）</h3>'+
+    (lgUnit
+      ? ('<div class="dw-acts">'+
+         '<button class="act" onclick="act(\'lifecycle_start\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">启动</button>'+
+         '<button class="act ghost" onclick="act(\'lifecycle_stop\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">停止</button>'+
+         '<button class="act ghost" onclick="act(\'lifecycle_restart\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">重启</button>'+
+         '<button class="act ghost" onclick="act(\'lifecycle_verify\',{id:\''+esc(lgUnit.id)+'\'},\'dw-out\')">验证</button>'+
+         '</div><div class="hint" style="margin-top:6px">单元 '+esc(lgUnit.id)+' · 最近验证：'+
+         (lgUnit.verify&&lgUnit.verify.ok===true?'通过':(lgUnit.verify&&lgUnit.verify.ok===false?'失败':'未验证'))+
+         (lgUnit.verify&&lgUnit.verify.at?(' · '+esc(lgUnit.verify.at)):'')+'</div>')
+      : '<div class="hint">该执行体不在受管单元清单内（受管 = 六个马维斯 + 三个 WorkBuddy + DeepSeek API）。</div>')+
+    '</div>';
   h+='<div class="dw-sec"><h3>诊断与动作</h3><div class="dw-acts">'+
     '<button class="act ghost" onclick="act(\'web_health\',{id:\''+esc(id)+'\'},\'dw-out\')">健康检查</button>'+
     '<button class="act ghost" onclick="act(\'web_preflight\',{ids:[\''+esc(id)+'\']},\'dw-out\')">只读预检</button>'+
@@ -1761,6 +1810,127 @@ function artifact(dry){
   .then(function(j){ out('ar-out',j); if(!dry&&j.ok) refresh(); });
 }
 
+// ── 管控：受管单元启停 / 验证 / 宿主进程 ──────────────────
+function opsStateName(s){
+  return {running:'运行中',stopped:'已停止',standby:'待命',mixed:'部分运行',unknown:'未知'}[s]||s||'—';
+}
+function renderOps(st){
+  var lc=(st&&st.lifecycle)||{units:[],hosts:{},api:{},events:[],counts:{}};
+  var units=lc.units||[], ubox=document.getElementById('ops-units');
+  if(ubox){
+    var cnt=lc.counts||{};
+    var h='<div class="filters"><span class="pill ok">受管 '+esc(cnt.total!=null?cnt.total:units.length)+'</span>'+
+      '<span class="pill '+(cnt.running?'ok':'warn')+'">运行中 '+esc(cnt.running||0)+'</span>'+
+      '<span class="pill '+(cnt.stopped?'warn':'')+'">已停止 '+esc(cnt.stopped||0)+'</span>'+
+      '<span class="pill '+(cnt.verified?'ok':'')+'">验证通过 '+esc(cnt.verified||0)+' / '+esc(units.length)+'</span></div>';
+    h+='<table><tr><th>单元</th><th>职责 / 批次</th><th>主机</th><th>状态</th><th>最近验证</th><th>操作</th></tr>';
+    units.forEach(function(u){
+      var v=u.verify||{};
+      var vtxt = v.ok===true ? '<span class="pill ok">通过</span> <span class="hint">'+esc(v.at||'')+'</span>'
+        : (v.ok===false ? '<span class="pill bad">失败</span> <span class="hint">'+esc(v.at||'')+'</span>'
+                        : '<span class="hint">未验证</span>');
+      var stBadge='<span class="pill '+(u.state==='running'?'ok':(u.state==='stopped'?'bad':'warn'))+'">'+
+        esc(opsStateName(u.state))+'</span>';
+      var tip=v.summary?(' title="'+esc(v.summary)+'"'):'';
+      h+='<tr><td><b>'+esc(u.name)+'</b><div class="hint mono">'+esc(u.id)+'</div></td>'+
+        '<td>'+esc(u.duty||'')+(u.batch?'<div class="hint">批次 '+esc(u.batch)+'</div>':'')+'</td>'+
+        '<td>'+esc(u.host_name||u.host)+'</td><td>'+stBadge+'</td><td'+tip+'>'+vtxt+'</td>'+
+        '<td><button class="act" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_start\')">启动</button>'+
+        '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_stop\')">停止</button>'+
+        '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_restart\')">重启</button>'+
+        '<button class="act ghost" onclick="opsAct(\''+esc(u.id)+'\',\'lifecycle_verify\')">验证</button></td></tr>';
+    });
+    h+='</table>';
+    ubox.innerHTML=h;
+  }
+  var abox=document.getElementById('ops-api'); var api=lc.api||{};
+  if(abox){
+    var lv=api.last_verify||{};
+    abox.innerHTML='<div class="kv">'+
+      '<div class="k">Key</div><div>'+(api.configured?'<span class="pill ok">已配置</span>':'<span class="pill bad">未配置</span>')+
+        ' <span class="hint">source='+esc(api.source||'—')+'（明文不显示）</span></div>'+
+      '<div class="k">模型</div><div class="mono">deepseek-chat / deepseek-reasoner</div>'+
+      '<div class="k">最近验证</div><div>'+(lv.ok===true?'<span class="pill ok">通过</span>':(lv.ok===false?'<span class="pill bad">失败</span>':'<span class="hint">未验证</span>'))+
+        ' <span class="hint">'+esc(lv.at||'')+'</span></div>'+
+      '<div class="k">验证明细</div><div class="hint">'+esc(lv.summary||'—')+'</div>'+
+      '</div>';
+  }
+  var hbox=document.getElementById('ops-hosts'); var hs=lc.hosts||{};
+  if(hbox){
+    var local=hs.local||{}, apps=local.apps||{};
+    var hh='<table><tr><th>客户端</th><th>状态</th><th>操作</th></tr>';
+    Object.keys(apps).forEach(function(k){
+      var a=apps[k]||{}, r=a.running;
+      hh+='<tr><td><b>'+esc(a.label||k)+'</b><div class="hint mono">'+esc((a.procs||[]).join(' / '))+'</div></td>'+
+        '<td>'+(r===true?'<span class="pill ok">运行中</span>':(r===false?'<span class="pill bad">未运行</span>':'<span class="hint">未探测</span>'))+'</td>'+
+        '<td><button class="act" onclick="hostAct(\''+esc(k)+'\',\'start\')">启动</button>'+
+        '<button class="act ghost" onclick="hostAct(\''+esc(k)+'\',\'stop\')">停止</button></td></tr>';
+    });
+    hh+='</table><div class="hint" style="margin-top:6px">槽位共用同一台机器的客户端进程；停止会中断该机全部对话'+
+      '（本机 WorkBuddy 还承载当前会话与 AgentDesk 服务，二次确认后才发 force）。</div>'+
+      '<div class="hint" style="margin-top:4px">移动云电脑：'+esc((hs.cloudpc||{}).note||'共享 L 盘，进程不可直接探测')+'</div>'+
+      '<div class="hint">腾讯云：'+esc((hs.tccloud||{}).note||'经 SSH 别名探测')+'</div>';
+    hbox.innerHTML=hh;
+  }
+  var ebox=document.getElementById('ops-events');
+  if(ebox){
+    var evs=lc.events||[];
+    ebox.innerHTML = evs.length ? ('<table><tr><th>时间</th><th>单元</th><th>动作</th><th>结果</th><th>说明</th></tr>'+
+      evs.slice().reverse().map(function(e){
+        return '<tr><td class="mono">'+esc(e.at||'')+'</td><td class="mono">'+esc(e.unit||'')+'</td><td>'+esc(e.action||'')+'</td>'+
+          '<td>'+(e.ok?'<span class="pill ok">OK</span>':'<span class="pill bad">失败</span>')+'</td>'+
+          '<td class="hint">'+esc(e.detail||'')+'</td></tr>';
+      }).join('')+'</table>') : '<div class="hint">还没有管控事件。</div>';
+  }
+}
+function opsAct(id, name){
+  var msg=document.getElementById('ops-msg');
+  if(msg) msg.textContent='执行中… '+name+' '+id;
+  post(name,{id:id}).then(function(j){
+    var bad = j && j.ok===false;
+    var txt = bad ? ('失败：'+(j.why||'')) : ('完成：'+name+' '+id);
+    if(msg) msg.textContent = txt + (j&&j.note?(' · '+j.note):'');
+    toast(txt, bad?'bad':'ok');
+    return refresh();
+  });
+}
+function opsVerifyAll(){
+  var msg=document.getElementById('ops-msg');
+  if(msg) msg.textContent='验证中（含 DeepSeek API 真实调用，约 10~30 秒）…';
+  post('lifecycle_verify',{id:'all'}).then(function(j){
+    var t='验证完成：'+(j.passed||0)+' / '+(j.total||0)+' 通过';
+    if(msg) msg.textContent=t;
+    toast(t, j && j.ok?'ok':'bad');
+    return refresh();
+  });
+}
+function apiVerify(){
+  var el=document.getElementById('ops-api-out');
+  if(el) el.textContent='真实调用 deepseek-chat / deepseek-reasoner 验证中…';
+  post('lifecycle_verify',{id:'deepseek-api'}).then(function(j){
+    if(el) el.textContent=JSON.stringify(j,null,2);
+    toast('DeepSeek API 验证：'+(j && j.ok?'通过':'失败'), j && j.ok?'ok':'bad');
+    return refresh();
+  });
+}
+function hostAct(vendor, action){
+  var body={vendor:vendor, action:action};
+  if(action==='stop'){
+    var tip = vendor==='workbuddy'
+      ? '停止本机 WorkBuddy 客户端会立即中断当前工作会话与 AgentDesk 服务（本页会断）。确定继续？'
+      : '停止本机马维斯客户端会关闭其全部对话窗口。确定继续？';
+    if(!confirm(tip)) return;
+    body.force=true;
+  }
+  var el=document.getElementById('ops-host-out');
+  if(el) el.textContent='执行中… '+vendor+' '+action;
+  post('host_control',body).then(function(j){
+    if(el) el.textContent=JSON.stringify(j,null,2);
+    toast('宿主 '+vendor+' '+action+'：'+(j && j.ok?'完成':'失败'), j && j.ok?'ok':'bad');
+    return refresh();
+  });
+}
+
 (function(){
   var ERR_ONCE=false;
   window.addEventListener('error',function(ev){
@@ -1793,7 +1963,7 @@ function artifact(dry){
   // 深链：?agent=<id> 直接打开工作台（可分享/刷新保持）
   var m=/[?&]agent=([^&]+)/.exec(location.search);
   if(m){ try{ openWorkbench(decodeURIComponent(m[1])); }catch(e){} }
-  setInterval(function(){ if(TAB==='ov'||TAB==='ch') refresh(); }, 15000);
+  setInterval(function(){ if(TAB==='ov'||TAB==='ch'||TAB==='ops') refresh(); }, 15000);
 })();
 """
 

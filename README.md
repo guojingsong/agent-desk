@@ -44,6 +44,7 @@ AgentDesk 是「智能体通道管理台」（管活由谁发出、发出后回�
 | API 通道 | 通道状态 / 激活 / 退回网页版 | `api_status` / `api_activate` / `api_restore_web` |
 | 受围栏 agent loop | 路径围栏 + 命令白名单 + 写入白名单 + 步数/超时上限 + 逐步留痕 | `agent_run` / `agent_runs` |
 | 痕迹 | 每次收发与每步工具调用落 `data/trace/` | `tr` 页签 |
+| 生命周期管理（2026-12-23） | 九个执行体槽位（`mavis-1..6`、`workbuddy-1..3`）+ `deepseek-api` 共 10 个受管单元：启动 / 停止 / 重启 / 验证；本机宿主客户端进程启停（停止需 force 二次确认）；API 单元真实调用验证；画面「管控」页签 + CLI + HTTP 动作；真值是名册 `status`，验证与事件落 `data/lifecycle.json` 并追加 `kind=verify` 证据 | `--lifecycle` / `--start` / `--stop` / `--restart` / `--verify` / `--host-control`；HTTP `lifecycle_*` / `host_control`；详见 `docs/生命周期管理-启停与画面控制.md` |
 
 ### 不覆盖（保留在 V1.0 元工具）
 
@@ -96,6 +97,7 @@ agent-desk/
 │   ├── cdp.py             纯标准库 WebSocket / CDP 客户端
 │   ├── web_channel.py     网页版会话通道
 │   ├── api_channel.py     API 通道 + 受围栏 agent loop
+│   ├── lifecycle.py       生命周期：10 个受管单元的启停 / 验证 / 宿主客户端控制
 │   ├── state.py           只读投影
 │   ├── server.py          HTTP 服务与三道闸
 │   ├── ui.py              单页管理台（侧栏导航 + Ctrl+K 命令面板 + P0/P1/P2 驾驶舱 + 抽屉分页）
@@ -118,6 +120,12 @@ python -m agentdesk --selftest              # 离线自检，不需要浏览器�
 python -m agentdesk --list                  # 名册与绑定的只读视图
 python -m agentdesk --state                 # 完整状态 JSON（页面同源数据）
 python -m agentdesk --bind dev-1 --chat-id abc-123_XY   # 手工挂接已有会话
+python -m agentdesk --lifecycle              # 受管单元（6 马维斯 + 3 WorkBuddy + DeepSeek API）一览
+python -m agentdesk --start mavis-1          # 启动单元（槽位置在岗；deepseek-api 启用 API 成员）
+python -m agentdesk --stop mavis-1           # 停止单元（槽位置暂停；API 成员 paused 后 api_chat 拒绝）
+python -m agentdesk --restart mavis-1        # 重启单元
+python -m agentdesk --verify all             # 验证全部 10 个单元（含 DeepSeek API 真调用）
+python -m agentdesk --host-control mavis:start         # 本机宿主客户端进程控制（stop 需 :force）
 python -m agentdesk --preflight              # 只读预检全部已绑定执行体（不发消息）
 python -m agentdesk --preflight dev-1,qa-1   # 只读预检指定执行体
 python -m agentdesk --evidence                # 证据态汇总（verified/seed/rejected）
@@ -178,3 +186,4 @@ python tools/verify_selectors.py            # 选择器与 V1.0 静态一致性�
 | AC-17 | `pytest -k placeholder` | 输入框只剩 placeholder（Slate/ProseMirror 子节点）判为已清空；负向对照：声明无占位时必须判 stuck |
 | AC-18 | `pytest -k evidence` | 三态派生：预检=seed、真发带原文=verified、最近失败=rejected；**真发无原文只能算 seed**（负向对照，防注水） |
 | AC-19 | `python tools/audit.py` | 17 项 unified gate：名册合法 / active 有证据 / 证据不悬空 / verified 带原文 / 模式卡完整且引用不悬空 / 解析无空组 / **README 站数=证据站数** / 自检 / 零依赖 / 前端 / 选择器 / e2e / pytest / 服务指纹 |
+| AC-20 | `python -m agentdesk --lifecycle` → `--verify all` | 10 个受管单元齐全；验证逐步核对 名册/通道/派工目录/工作包/交付目录/宿主客户端（或 API 真调用）；停止后 `status=paused` 且 `api_chat` 被拒；宿主停止无 `force` 被拒 |

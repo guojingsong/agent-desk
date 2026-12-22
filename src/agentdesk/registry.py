@@ -223,6 +223,16 @@ def save_agent(meta: dict) -> dict:
         "note": str(pick("note", "") or ""),
     }
     body = "\n## 笔记\n\n- 由 AgentDesk 名册维护，正文只记与「怎么派活」有关的事。\n"
+    # 更新已有名册时保留正文（笔记里记着怎么派活、工作包路径等）；
+    # 早期实现每次保存都重写 body，改一次状态就把笔记冲掉——实测踩过，别再犯。
+    if p.is_file():
+        try:
+            old_text = p.read_text(encoding="utf-8")
+            m = re.match(r"^---\s*\n.*?\n---\s*\n", old_text, re.S)
+            if m and old_text[m.end():].strip():
+                body = old_text[m.end():]
+        except OSError:
+            pass
     _atomic_write(p, _fm_render(row, body))
     return row
 

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import (api_channel, catalog, evidence, parsers, paths, patterns,
+from . import (api_channel, catalog, evidence, lifecycle, parsers, paths, patterns,
                registry, settings, state, web_channel)
 
 MAX_BODY = 65536
@@ -328,6 +328,33 @@ def act_loop_runs(params: dict) -> dict:
     return api_channel.list_runs(str(_p(params, "id")))
 
 
+# ── 生命周期（九个槽位 + DeepSeek API，2026-12-23）────────────
+
+def act_lifecycle_list(params: dict) -> dict:
+    return {"ok": True, "lifecycle": lifecycle.summary(probe=True)}
+
+
+def act_lifecycle_start(params: dict) -> dict:
+    return lifecycle.start(str(_p(params, "id")))
+
+
+def act_lifecycle_stop(params: dict) -> dict:
+    return lifecycle.stop(str(_p(params, "id")))
+
+
+def act_lifecycle_restart(params: dict) -> dict:
+    return lifecycle.restart(str(_p(params, "id")))
+
+
+def act_lifecycle_verify(params: dict) -> dict:
+    return lifecycle.verify(str(_p(params, "id") or "all"))
+
+
+def act_host_control(params: dict) -> dict:
+    return lifecycle.host_control(str(_p(params, "vendor")), str(_p(params, "action")),
+                                  force=_bool(params, "force", False))
+
+
 ACTIONS = {
     "agent_save": act_agent_save,
     "agent_update": act_agent_update,
@@ -364,6 +391,12 @@ ACTIONS = {
     "api_chat": act_api_chat,
     "loop_run": act_loop_run,
     "loop_runs": act_loop_runs,
+    "lifecycle_list": act_lifecycle_list,
+    "lifecycle_start": act_lifecycle_start,
+    "lifecycle_stop": act_lifecycle_stop,
+    "lifecycle_restart": act_lifecycle_restart,
+    "lifecycle_verify": act_lifecycle_verify,
+    "host_control": act_host_control,
 }
 
 
