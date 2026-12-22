@@ -177,14 +177,17 @@ def run_audit(quick: bool = False) -> dict:
     r.check("解析配置可加载且无空组", not bad_parser, "; ".join(bad_parser[:3]))
 
     # ── 9. 文书不漂移：README 声称的站数 == 证据算出的站数 ──
+    # 口径：只看「真发成功且带回复原文」的行，且 site 必须是网页版站点目录里的站点。
+    # 早期实现把该执行体的 preflight 等旁证行的 site 也算进来（还把 agent-loop 写的
+    # site='api' 当成站点），会把「已真发验证 N 站」吹大；收窄到真发行本身。
+    from agentdesk import catalog
+    site_ids = {s["id"] for s in catalog.all_sites()}
     verified_sites = set()
     for aid in ev_ids & known:
-        rows = evidence.list_for(aid)
-        if any(x.get("kind") == "send" and x.get("ok")
-               and str(x.get("quote") or "").strip() for x in rows):
-            for x in rows:
-                if x.get("site"):
-                    verified_sites.add(x["site"])
+        for x in evidence.list_for(aid):
+            if (x.get("kind") == "send" and x.get("ok")
+                    and str(x.get("quote") or "").strip() and x.get("site") in site_ids):
+                verified_sites.add(x["site"])
     readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
     m = re.search(r"已真发验证\s*(\d+)\s*站", readme)
     claimed = int(m.group(1)) if m else -1
