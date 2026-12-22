@@ -141,7 +141,8 @@ python tools\audit.py --quick                # 跳过 pytest/e2e（更快，不�
 python -m agentdesk --enroll --dry           # 纳管清单（不写盘）
 python -m agentdesk --enroll                 # 幂等纳管现有智能体
 python -m agentdesk --unbind dev-1         # 解除绑定，不删名册
-python -m agentdesk --serve --port 8791     # 管理台（默认只绑 127.0.0.1）
+python -m agentdesk --serve --port 8791     # 管理台（默认绑 0.0.0.0，局域网可访问）
+python -m agentdesk --serve --host 127.0.0.1  # 仅本机回环访问
 python -m agentdesk --serve --read-only     # 只读管理台：投影 writable=false
 
 python tools/e2e_coldstart.py               # 冷启动端到端（17 项，空临时根）
@@ -162,7 +163,7 @@ python tools/verify_selectors.py            # 选择器与 V1.0 静态一致性�
 
 ## 7. 安全边界
 
-- 服务默认只绑 `127.0.0.1`；`--lan` 必须同时给 `--token`，且未带令牌的页面对局域网只读。
+- 服务默认监听 `0.0.0.0`（局域网可访问），页面内嵌同源写令牌，**只应在可信局域网内使用**；只给本机用传 `--host 127.0.0.1`；`--lan` 必须同时给 `--token`，否则拒绝启动。
 - `POST /api/action` 校验 `X-Console-Token` 与 `Host`，失败一律 403，不回显内部错误。
 - agent loop 的写盘只能落在 `--allow-write` 指定的前缀内；命令只允许白名单前缀。
 - 密钥只从 `DEEPSEEK_API_KEY`、工程根 `.env` 或 `agentdesk.json [api].key_file`

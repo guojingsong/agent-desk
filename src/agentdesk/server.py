@@ -7,8 +7,8 @@
     POST /api/action  受控写：{"action": "...", "params": {...}}
 
 三道闸（V1.0 实战验证过，退回任意一道都等于自造漏洞）：
-    ① 默认只绑回环；`--lan` 必须同时给 `--token`，否则启动即报错（不静默放开）
-    ② POST 校验 `X-Console-Token`；LAN 模式下未带令牌的页面只读
+    ① 默认绑 0.0.0.0（局域网可访问）；`--lan` 必须同时给 `--token`，否则启动即报错（不静默放开）
+    ② POST 校验 `X-Console-Token`；局域网内打开页面会拿到内嵌令牌，可写）
     ③ POST 校验 `Host` 是 IP 字面量或 localhost（防 DNS rebinding）
 
 错误处理原则：内部异常一律转 JSON 并截断到 200 字符；不回显堆栈，
@@ -23,6 +23,7 @@ import ipaddress
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -422,6 +423,26 @@ def apply_action(name: str, params: dict) -> dict:
 
 # ── HTTP ─────────────────────────────────────────────────
 
+def lan_ipv4() -> str:
+    """取本机局域网 IPv4（默认路由网卡；取不到返回空串）。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        return "" if ip.startswith("127.") else ip
+    except OSError:
+        return ""
+
+
 def host_ok(host: str) -> bool:
     """只接受 IP 字面量与 localhost：挡 DNS rebinding。"""
     h = str(host or "").strip().strip("[]")
@@ -493,8 +514,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             from . import ui
             st = state.build(tab=tab, agent_id=aid, writable=self.allow_write)
-            is_loop = self.client_address[0] in ("127.0.0.1", "::1")
-            tok = self.token if (self.allow_write and (is_loop or not self.lan)) else ""
+            # 局域网模式下也把令牌内嵌给同源页面（用户明确要的画面控制）；
+            # 仍只认同源页面：跨域读不到 HTML 就拿不到令牌。
+            tok = self.token if self.allow_write else ""
             return self._send(200, ui.render(st, token=tok).encode("utf-8"),
                               "text/html; charset=utf-8")
         return self._send(404, b"not found", "text/plain")
@@ -553,9 +575,14 @@ def serve(host: str, port: int, token: str, allow_write: bool, lan: bool,
         except OSError as exc:
             last = exc
             continue
-        url = "http://%s:%d/" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, p)
-        print("元工具-AgentDesk 管理台：%s" % url)
-        print("  只读投影 + 受控写；写动作需要令牌（已内嵌本地页面）")
+        if host in ("0.0.0.0", "::"):
+            lan = lan_ipv4()
+            if lan:
+                print("元工具-AgentDesk 管理台（局域网）：http://%s:%d/" % (lan, p))
+            print("  本机：http://127.0.0.1:%d/" % p)
+        else:
+            print("元工具-AgentDesk 管理台：http://%s:%d/" % (host, p))
+        print("  只读投影 + 受控写；写动作需要令牌（已内嵌同源页面）")
         print("  Ctrl+C 停止")
         try:
             srv.serve_forever()

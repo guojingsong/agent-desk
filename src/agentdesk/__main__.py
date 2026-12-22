@@ -308,7 +308,8 @@ def main(argv: list = None) -> int:
     ap.add_argument("--mcp", action="store_true",
                     help="以 MCP stdio 服务运行（给马维斯等 MCP 客户端接入；stdin/stdout JSON-RPC）")
     ap.add_argument("--serve", action="store_true", help="启动管理台")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="0.0.0.0",
+                    help="监听地址（默认 0.0.0.0 = 局域网可访问；只给本机用请传 127.0.0.1）")
     ap.add_argument("--port", type=int, default=8791)
     ap.add_argument("--token", default="", help="写动作令牌；留空则自动生成（仅回环）")
     ap.add_argument("--lan", action="store_true", help="允许局域网访问（必须同时给 --token）")
