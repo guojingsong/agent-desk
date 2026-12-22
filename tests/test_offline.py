@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import threading
@@ -21,8 +22,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agentdesk import (api_channel, catalog, evidence, lifecycle, parsers, paths,  # noqa: E402
-                      patterns, registry, state, ui, web_channel)
+from agentdesk import (api_channel, catalog, evidence, lifecycle, mcp_server,  # noqa: E402
+                      parsers, paths, patterns, registry, state, ui, web_channel)
 from agentdesk import server as srv  # noqa: E402
 
 
@@ -1859,3 +1860,108 @@ def test_set_rules_rejects_unknown_unit(env):
         lifecycle.set_rules("nope", "x")
     with pytest.raises(ValueError):
         lifecycle.launch_prompt("nope")
+
+
+# ── MCP stdio 服务（2026-12-23）：给马维斯等 MCP 客户端接入 ──────────
+
+def _stub_hosts(monkeypatch, running=True):
+    monkeypatch.setattr(lifecycle, "host_status", lambda probe=True: {
+        "local": {"key": "local", "name": "本机", "probed": True, "apps": {
+            "mavis": {"label": "马维斯客户端", "running": running, "procs": [], "probed": True},
+            "workbuddy": {"label": "WorkBuddy 客户端", "running": running,
+                          "procs": [], "probed": True}}},
+        "cloudpc": {}, "tccloud": {}})
+
+
+def test_mcp_protocol_initialize_tools_list_and_errors(env):
+    """initialize 回显协议版本；tools/list 暴露 8 个工具；通知不回应；未知方法报 -32601。"""
+    init = mcp_server.handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capacities": {},
+                   "clientInfo": {"name": "test", "version": "1"}}})
+    res = init["result"]
+    assert res["protocolVersion"] == "2024-11-05"
+    assert res["serverInfo"]["name"] == "agentdesk"
+    assert "tools" in res["capabilities"]
+    assert mcp_server.handle_message(
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    tl = mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    names = [t["name"] for t in tl["result"]["tools"]]
+    assert names == ["lifecycle_list", "lifecycle_verify", "lifecycle_start",
+                     "lifecycle_stop", "lifecycle_restart", "lifecycle_prompt",
+                     "lifecycle_set_rules", "host_control"]
+    assert all(t["inputSchema"]["type"] == "object" for t in tl["result"]["tools"])
+    bad = mcp_server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "nope/method"})
+    assert bad["error"]["code"] == -32601
+    assert mcp_server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "ping"})["result"] == {}
+
+
+def test_mcp_tools_drive_lifecycle_prompt_rules_and_audit(env, tmp_path, monkeypatch):
+    """MCP 工具与画面/CLI 同源：停止→paused、规则写进提示词、重置回默认、启动→running、落审计。"""
+    _mk_slot(tmp_path, "mavis-1")
+    _stub_hosts(monkeypatch, running=True)
+    r = mcp_server.call_tool("lifecycle_list", {"probe": False})
+    j = json.loads(r["content"][0]["text"])
+    assert j["counts"]["total"] == 10 and len(j["units"]) == 10 and not r.get("isError")
+
+    r = mcp_server.call_tool("lifecycle_stop", {"id": "mavis-1"})
+    assert json.loads(r["content"][0]["text"])["state"] == "stopped"
+    assert registry.get_agent("mavis-1")["status"] == "paused"
+
+    r = mcp_server.call_tool("lifecycle_prompt", {"id": "mavis-1"})
+    txt = r["content"][0]["text"]
+    assert txt.startswith("【启动提示词 ·") and "管理路径：" in txt
+
+    r = mcp_server.call_tool("lifecycle_set_rules",
+                             {"id": "mavis-1", "rules": "MCP 自定义规则一行"})
+    j = json.loads(r["content"][0]["text"])
+    assert j["custom"] is True and "MCP 自定义规则一行" in j["rules"]
+    txt2 = mcp_server.call_tool("lifecycle_prompt", {"id": "mavis-1"})["content"][0]["text"]
+    assert "MCP 自定义规则一行" in txt2
+    r = mcp_server.call_tool("lifecycle_set_rules", {"id": "mavis-1", "reset": True})
+    assert json.loads(r["content"][0]["text"])["custom"] is False
+
+    r = mcp_server.call_tool("lifecycle_start", {"id": "mavis-1"})
+    assert json.loads(r["content"][0]["text"])["state"] == "running"
+    assert registry.get_agent("mavis-1")["status"] == "active"
+
+    rows = [json.loads(x) for x in
+            (tmp_path / "data" / "mcp_calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    tools = [x["tool"] for x in rows]
+    assert "lifecycle_stop" in tools and "lifecycle_start" in tools and "lifecycle_prompt" in tools
+    assert all(x["ok"] is True for x in rows)
+    assert all("MCP 自定义规则一行" not in json.dumps(x, ensure_ascii=False) for x in rows)
+
+
+def test_mcp_host_stop_needs_force_and_unknown_tool_is_error(env, monkeypatch):
+    _stub_hosts(monkeypatch, running=True)
+    r = mcp_server.call_tool("host_control", {"vendor": "mavis", "action": "stop"})
+    assert r.get("isError") is True and "force" in r["content"][0]["text"]
+    r = mcp_server.call_tool("host_control", {"vendor": "mavis", "action": "start"})
+    assert not r.get("isError") and json.loads(r["content"][0]["text"])["running"] is True
+    r = mcp_server.call_tool("nope", {})
+    assert r.get("isError") is True and "未知工具" in r["content"][0]["text"]
+    r = mcp_server.call_tool("lifecycle_stop", {})
+    assert r.get("isError") is True and "需要单元 id" in r["content"][0]["text"]
+
+
+def test_mcp_serve_stdio_loop_clean_protocol(env):
+    """serve() 的 stdout 只能是 JSON-RPC 行：通知不回、请求逐条有序回、坏 JSON 报 -32700。"""
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "lifecycle_list", "arguments": {"probe": False}}},
+    ]
+    inp = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n")
+    out = io.StringIO()
+    assert mcp_server.serve(stdin=inp, stdout=out) == 0
+    rows = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+    assert [x["id"] for x in rows] == [1, 2, 3]
+    assert rows[2]["result"]["content"][0]["text"]
+
+    out2 = io.StringIO()
+    mcp_server.serve(stdin=io.StringIO("{not json\n"), stdout=out2)
+    assert json.loads(out2.getvalue())["error"]["code"] == -32700

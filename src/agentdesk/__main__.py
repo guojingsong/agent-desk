@@ -305,6 +305,8 @@ def main(argv: list = None) -> int:
                     help="打印启动提示词（管理路径 + 智能体名称 + 能力规则；给单元 id，留空/all = 全部）")
     ap.add_argument("--set-rules", nargs=2, metavar=("ID", "TEXT"),
                     help="设置单元能力规则（TEXT 为 :default 时恢复默认模板）")
+    ap.add_argument("--mcp", action="store_true",
+                    help="以 MCP stdio 服务运行（给马维斯等 MCP 客户端接入；stdin/stdout JSON-RPC）")
     ap.add_argument("--serve", action="store_true", help="启动管理台")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8791)
@@ -333,6 +335,9 @@ def main(argv: list = None) -> int:
     ap.add_argument("--worker-selftest", action="store_true", help="工人模式离线自检")
     a = ap.parse_args(argv)
 
+    if a.mcp:
+        from . import mcp_server
+        return mcp_server.serve()
     if a.worker_selftest:
         from . import worker
         return worker.selfcheck()

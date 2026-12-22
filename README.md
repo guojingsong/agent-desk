@@ -45,6 +45,7 @@ AgentDesk 是「智能体通道管理台」（管活由谁发出、发出后回�
 | 受围栏 agent loop | 路径围栏 + 命令白名单 + 写入白名单 + 步数/超时上限 + 逐步留痕 | `agent_run` / `agent_runs` |
 | 痕迹 | 每次收发与每步工具调用落 `data/trace/` | `tr` 页签 |
 | 生命周期管理（2026-12-23） | 九个执行体槽位（`mavis-1..6`、`workbuddy-1..3`）+ `deepseek-api` 共 10 个受管单元：启动 / 停止 / 重启 / 验证；**启动提示词**（含管理路径、智能体名称、能力规则）一键复制；**能力规则**按单元在管控页设置（存储 `data/lifecycle.json` 的 `rules`，恢复默认回内置模板）；本机宿主客户端进程启停（停止需 force 二次确认）；API 单元真实调用验证；画面「管控」页签 + CLI + HTTP 动作；真值是名册 `status`，验证与事件落 `data/lifecycle.json` 并追加 `kind=verify` 证据 | `--lifecycle` / `--start` / `--stop` / `--restart` / `--verify` / `--prompt` / `--set-rules` / `--host-control`；HTTP `lifecycle_*` / `host_control`；详见 `docs/生命周期管理-启停与画面控制.md` |
+| MCP 服务（2026-12-23） | `python -m agentdesk --mcp`：零依赖 MCP stdio 服务（JSON-RPC 2.0；stdout 只出协议行、日志进 stderr）；8 个工具 `lifecycle_list` / `lifecycle_verify` / `lifecycle_start` / `lifecycle_stop` / `lifecycle_restart` / `lifecycle_prompt` / `lifecycle_set_rules` / `host_control`；与画面/CLI 同源真值；每次调用追加审计 `data/mcp_calls.jsonl`（不记规则与提示词正文）；供马维斯「自定义配置 MCP」接入 | `--mcp`；详见 `docs/MCP服务-马维斯接入.md` |
 
 ### 不覆盖（保留在 V1.0 元工具）
 
@@ -98,6 +99,7 @@ agent-desk/
 │   ├── web_channel.py     网页版会话通道
 │   ├── api_channel.py     API 通道 + 受围栏 agent loop
 │   ├── lifecycle.py       生命周期：10 个受管单元的启停 / 验证 / 宿主客户端控制
+│   ├── mcp_server.py     MCP stdio 服务（8 个工具；给马维斯自定义连接接入）
 │   ├── state.py           只读投影
 │   ├── server.py          HTTP 服务与三道闸
 │   ├── ui.py              单页管理台（侧栏导航 + Ctrl+K 命令面板 + P0/P1/P2 驾驶舱 + 抽屉分页）
@@ -126,6 +128,7 @@ python -m agentdesk --stop mavis-1           # 停止单元（槽位置暂停；
 python -m agentdesk --restart mavis-1        # 重启单元
 python -m agentdesk --verify all             # 验证全部 10 个单元（含 DeepSeek API 真调用）
 python -m agentdesk --host-control mavis:start         # 本机宿主客户端进程控制（stop 需 :force）
+python -m agentdesk --mcp                   # 以 MCP stdio 服务运行（马维斯等 MCP 客户端接入）
 python -m agentdesk --prompt mavis-1         # 打印启动提示词（管理路径 + 智能体名称 + 能力规则）
 python -m agentdesk --set-rules mavis-1 "只读核验；不自行提交"   # 设置能力规则（:default 恢复默认）
 python -m agentdesk --preflight              # 只读预检全部已绑定执行体（不发消息）
@@ -190,3 +193,4 @@ python tools/verify_selectors.py            # 选择器与 V1.0 静态一致性�
 | AC-19 | `python tools/audit.py` | 17 项 unified gate：名册合法 / active 有证据 / 证据不悬空 / verified 带原文 / 模式卡完整且引用不悬空 / 解析无空组 / **README 站数=证据站数** / 自检 / 零依赖 / 前端 / 选择器 / e2e / pytest / 服务指纹 |
 | AC-20 | `python -m agentdesk --lifecycle` → `--verify all` | 10 个受管单元齐全；验证逐步核对 名册/通道/派工目录/工作包/交付目录/宿主客户端（或 API 真调用）；停止后 `status=paused` 且 `api_chat` 被拒；宿主停止无 `force` 被拒 |
 | AC-21 | `--prompt mavis-1` / `--prompt workbuddy-3` / `--set-rules` / 管控页「启动提示词与能力规则」 | 提示词含管理路径 + 智能体名称 + 能力规则 + 工作包/交付路径（腾讯云走 `C:\rhgc\w3` 无 `L:` 路径）；改规则后提示词与投影同步，恢复默认回模板；离线测试与前端实渲染通过 |
+| AC-22 | MCP stdio（`initialize` → `tools/list` → `tools/call`） | `--mcp` 回显协议版本、8 个工具齐全；`lifecycle_stop`/`start`/`prompt`/`set_rules` 与画面同源生效；`host_control` 无 `force` 拒绝；stdout 仅 JSON-RPC 行、通知不回应、坏 JSON 报 -32700；审计落 `data/mcp_calls.jsonl` |
