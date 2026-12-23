@@ -1894,7 +1894,7 @@ function renderOps(st){
     });
     hh+='</table><div class="hint" style="margin-top:6px">槽位共用同一台机器的客户端进程；停止会中断该机全部对话'+
       '（本机 WorkBuddy 还承载当前会话与 AgentDesk 服务，二次确认后才发 force）。</div>'+
-      '<div class="hint" style="margin-top:4px">移动云电脑：'+esc((hs.cloudpc||{}).note||'共享 L 盘，进程不可直接探测')+'</div>'+
+      '<div class="hint" style="margin-top:4px">移动云电脑：'+esc((hs.cloudpc||{}).note||'共享盘（本机 L: ＝ 云电脑 Z:），进程不可直接探测')+'</div>'+
       '<div class="hint">腾讯云：'+esc((hs.tccloud||{}).note||'经 SSH 别名探测')+'</div>';
     hbox.innerHTML=hh;
   }

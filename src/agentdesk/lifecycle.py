@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -78,10 +79,23 @@ UNITS = (
 
 HOSTS = {
     "local": {"key": "local", "name": "本机 TTT002"},
-    "cloudpc": {"key": "cloudpc", "name": "移动云电脑（共享 L 盘）"},
+    "cloudpc": {"key": "cloudpc", "name": "移动云电脑（共享盘 Z: ＝ 本机 L:）"},
     "tccloud": {"key": "tccloud", "name": "腾讯云 10_2_0_8"},
     "api": {"key": "api", "name": "DeepSeek API"},
 }
+
+#: 跨机盘符映射：同一份共享盘，本机是 L:，移动云电脑上是 Z:。
+#: 只用于「展示给云端执行体看的启动提示词」，本机读写/校验仍用 L:。
+HOST_DRIVE_MAP = {"cloudpc": {"L": "Z"}}
+
+
+def _host_path_text(host: str, text: str) -> str:
+    """把提示词里的盘符按目标机器映射（如 cloudpc: L:\\... → Z:\\...）。"""
+    out = str(text or "")
+    for src, dst in (HOST_DRIVE_MAP.get(str(host or "")) or {}).items():
+        out = re.sub(r"(?i)(?<![A-Za-z0-9_])%s:(?=[\\/])" % re.escape(src),
+                     dst + ":", out)
+    return out
 
 #: 宿主客户端（按 vendor）：procs=存活判据（任一进程在即算在跑）；kill=停止时结束的映像名
 LOCAL_APP = {
@@ -242,7 +256,7 @@ def host_status(probe: bool = True) -> dict:
         "local": {"key": "local", "name": HOSTS["local"]["name"], "probed": bool(probe),
                   "apps": apps},
         "cloudpc": {"key": "cloudpc", "name": HOSTS["cloudpc"]["name"], "probed": False,
-                    "note": "共享 L 盘：槽位状态跨机生效，进程需机上人员确认"},
+                    "note": "共享盘跨机生效（本机 L: ＝ 云电脑 Z:）；槽位状态跨机生效，进程需机上人员确认"},
         "tccloud": {"key": "tccloud", "name": HOSTS["tccloud"]["name"], "probed": False,
                     "note": "经 SSH 别名 %s 探测（验证时现测）" % TC_SSH_ALIAS},
     }
@@ -466,7 +480,7 @@ def _verify_slot(u: dict) -> list:
                                        "运行中" if running else ("未运行" if running is False else "未探测"))))
     elif u["host"] == "cloudpc":
         checks.append(_ck("宿主客户端", True,
-                          "未探测：移动云电脑共享 L 盘，本机不可直接探测其进程（需机上人员确认）"))
+                          "未探测：移动云电脑走共享盘（本机 L: ＝ 云电脑 Z:），本机不可直接探测其进程（需机上人员确认）"))
     elif u["host"] == "tccloud":
         r = _ssh_probe_tccloud()
         checks.append(_ck("宿主客户端", r["ok"], r["detail"]))
@@ -548,13 +562,15 @@ def _winpath(p) -> str:
 
 
 def _unit_mgmt_dir(u: dict) -> str:
-    """单元的管理路径：槽位取通道登记 dir（腾讯云无 L 盘，走远端 w3 目录）；API 走 AgentDesk 工程根。"""
+    """单元的管理路径：槽位取通道登记 dir（腾讯云无 L 盘，走远端 w3 目录）；API 走 AgentDesk 工程根。
+    云电脑槽位按 HOST_DRIVE_MAP 展示其机上盘符（Z:）。"""
     if u["kind"] == "api":
         return _winpath(paths.root().resolve())
     if u["host"] == "tccloud":
         return _winpath(TC_DIR)
     ch = registry.get_channel(_unit_targets(u)[0])
-    return _winpath(ch.get("dir") or DISPATCH_FALLBACK)
+    p = _winpath(ch.get("dir") or DISPATCH_FALLBACK)
+    return _host_path_text(u.get("host", ""), p)
 
 
 def default_rules(u: dict) -> str:
@@ -637,10 +653,14 @@ def _prompt_for(u: dict, rules: str) -> str:
     """拼启动提示词：管理路径 →（路径下面）智能体名称、能力规则 → 工作包 / 交付路径。"""
     targets = _unit_targets(u)
     mgmt = _unit_mgmt_dir(u)
+    drive_note = ("  （本机 L: 盘在移动云电脑上是 Z: 盘，同一份共享盘；以下路径均为云电脑上的 Z: 盘）"
+                  if u["host"] in HOST_DRIVE_MAP else "")
     lines = ["【启动提示词 · %s（%s）】" % (u["name"], u["id"]),
-             "管理路径：%s" % mgmt,
-             "  ├─ 智能体名称：%s（%s）" % (u["name"], " / ".join(targets)),
-             "  └─ 能力规则："]
+             "管理路径：%s" % mgmt]
+    if drive_note:
+        lines.append(drive_note)
+    lines += ["  ├─ 智能体名称：%s（%s）" % (u["name"], " / ".join(targets)),
+              "  └─ 能力规则："]
     for r in rules.split("\n"):
         if r.strip():
             lines.append("       " + r.strip())
@@ -663,8 +683,8 @@ def _prompt_for(u: dict, rules: str) -> str:
             ddir = Path(str(disp)).parent / "deliveries" / dv
             lines.append("交付目录：%s\\" % _winpath(ddir))
         lines.append("开工：先读管理路径下 README.md 与本槽位工作包，再写交付目录的 STARTED；完成后写 report.md / evidence.json / DONE。")
-    lines.append("说明：能力规则由 AgentDesk 管控页维护（http://127.0.0.1:8791/?tab=ops）；把本段完整发给对应聊天即可启动。")
-    return "\n".join(lines)
+    lines.append("说明：能力规则由 AgentDesk 管控页维护（http://192.168.1.2:8791/?tab=ops）；把本段完整发给对应聊天即可启动。")
+    return _host_path_text(u.get("host", ""), "\n".join(lines))
 
 
 def launch_prompt(unit_id: str) -> dict:

@@ -1848,6 +1848,19 @@ def test_launch_prompt_tccloud_uses_remote_dir_not_l_drive(env):
     assert "L:\\" not in p and "L:/" not in p
 
 
+def test_launch_prompt_cloudpc_shows_z_drive(env, tmp_path):
+    """移动云电脑 4~6 号（及 W2）：同一共享盘在云电脑上是 Z:，提示词里的路径必须全部写 Z:。"""
+    for uid in ("mavis-4", "mavis-5", "mavis-6", "workbuddy-2"):
+        p = lifecycle.launch_prompt(uid)["prompt"]
+        assert "管理路径：Z:\\" in p and "Z:\\githubworkspace" in p
+        assert "L:\\" not in p and "L:/" not in p
+        assert ("%s.md" % lifecycle.find_unit(uid)["package"]) in p
+        assert "交付目录：Z:\\" in p
+    # 本机槽位保持 L:，不受映射影响
+    p1 = lifecycle.launch_prompt("mavis-1")["prompt"]
+    assert "管理路径：L:\\" in p1 and "Z:\\" not in p1
+
+
 def test_launch_prompt_api_unit_lists_members_and_models(env):
     p = lifecycle.launch_prompt("deepseek-api")["prompt"]
     assert "智能体名称：DeepSeek API（api-chat / api-reasoner）" in p
